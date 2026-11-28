@@ -10,7 +10,7 @@ from io import BytesIO
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 import streamlit as st
 
 try:
@@ -25,6 +25,56 @@ try:
     HAS_GENAI = True
 except ImportError:
     HAS_GENAI = False
+
+try:
+    from sklearn.cluster import AgglomerativeClustering, DBSCAN, KMeans
+    from sklearn.compose import ColumnTransformer
+    from sklearn.decomposition import PCA
+    from sklearn.ensemble import (
+        AdaBoostClassifier,
+        AdaBoostRegressor,
+        ExtraTreesClassifier,
+        ExtraTreesRegressor,
+        GradientBoostingClassifier,
+        GradientBoostingRegressor,
+        HistGradientBoostingClassifier,
+        HistGradientBoostingRegressor,
+        IsolationForest,
+        RandomForestClassifier,
+        RandomForestRegressor,
+    )
+    from sklearn.feature_selection import SelectKBest, f_regression
+    from sklearn.impute import KNNImputer, SimpleImputer
+    from sklearn.linear_model import Lasso, LinearRegression, LogisticRegression, Ridge
+    from sklearn.metrics import (
+        accuracy_score,
+        classification_report,
+        confusion_matrix,
+        f1_score,
+        mean_absolute_error,
+        mean_squared_error,
+        precision_score,
+        r2_score,
+        recall_score,
+        silhouette_score,
+    )
+    from sklearn.model_selection import KFold, cross_val_score, train_test_split
+    from sklearn.naive_bayes import GaussianNB, MultinomialNB
+    from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+    from sklearn.neural_network import MLPClassifier, MLPRegressor
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import (
+        MinMaxScaler,
+        OneHotEncoder,
+        PowerTransformer,
+        RobustScaler,
+        StandardScaler,
+    )
+    from sklearn.svm import SVC, SVR
+    from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+    HAS_SKLEARN = True
+except ImportError:
+    HAS_SKLEARN = False
 
 st.set_page_config(
     page_title="I'm AI Buddy — Complete Data Science Studio",
@@ -205,6 +255,12 @@ defaults_state = {
     "uni_loaded_file": None,
     "uni_raw_df": None,
     "uni_df": None,
+    "uni_uploaded_img": None,
+    "uni_img_name": None,
+    "img_proc_mode": "Original (Auto-Inspected)",
+    "img_resize_w": 800,
+    "img_bright": 1.0,
+    "img_contrast": 1.0,
     "ds_action_log": [],
     "da_ai_summary": None,
     "sql_query_box_val": "SELECT * FROM dataset LIMIT 20;",
@@ -247,17 +303,167 @@ def log_ds_action(msg):
 
 @st.cache_data(show_spinner=False)
 def parse_table_from_bytes(raw_bytes: bytes, filename: str) -> pd.DataFrame:
-    bio = BytesIO(raw_bytes)
     if filename.lower().endswith(".xlsx"):
-        return pd.read_excel(bio)
+        return pd.read_excel(BytesIO(raw_bytes))
     for enc in ("utf-8", "utf-8-sig", "cp1252", "latin1"):
         try:
-            return pd.read_csv(bio, encoding=enc, low_memory=False)
+            return pd.read_csv(BytesIO(raw_bytes), encoding=enc, low_memory=False)
         except UnicodeDecodeError:
-            bio.seek(0)
             continue
-    bio.seek(0)
-    return pd.read_csv(bio, encoding="latin1", errors="replace", low_memory=False)
+    return pd.read_csv(BytesIO(raw_bytes), encoding="latin1", errors="replace", low_memory=False)
+
+
+@st.cache_data(show_spinner=False)
+def parse_image_from_bytes(raw_bytes: bytes) -> Image.Image:
+    img = Image.open(BytesIO(raw_bytes))
+    return img.convert("RGB")
+
+
+def inspect_image_metrics(pil_img):
+    rgb_img = pil_img.convert("RGB")
+    arr = np.asarray(rgb_img, dtype=np.float32)
+    w, h = rgb_img.size
+    means = arr.mean(axis=(0, 1))
+    brightness = float(np.mean(means))
+    contrast = float(np.std(arr))
+    ch_names = ["Red", "Green", "Blue"]
+    dom_ch = ch_names[int(np.argmax(means))]
+    total_px = w * h
+    if total_px >= 1_000_000:
+        tier = "High Resolution (1MP+)"
+    elif total_px >= 250_000:
+        tier = "Medium Resolution"
+    else:
+        tier = "Low Resolution"
+    return {
+        "width": w,
+        "height": h,
+        "brightness": round(brightness, 2),
+        "contrast": round(contrast, 2),
+        "dominant_channel": dom_ch,
+        "resolution_tier": tier,
+        "rgb_means": [round(float(x), 1) for x in means],
+    }
+
+
+def process_uploaded_image(pil_img, mode="Original (Auto-Inspected)", resize_w=800, bright_f=1.0, contrast_f=1.0):
+    work = pil_img.convert("RGB").copy()
+    if mode == "Resize (Keep Aspect Ratio)":
+        ow, oh = work.size
+        if ow > 0:
+            nh = max(1, int(oh * (resize_w / float(ow))))
+            work = work.resize((int(resize_w), nh), Image.Resampling.LANCZOS)
+    elif mode == "Grayscale":
+        work = ImageOps.grayscale(work).convert("RGB")
+    elif mode == "Sharpen":
+        work = work.filter(ImageFilter.SHARPEN)
+    elif mode == "Edge Enhance":
+        work = work.filter(ImageFilter.EDGE_ENHANCE_MORE)
+    elif mode == "Smooth / Blur":
+        work = work.filter(ImageFilter.SMOOTH_MORE)
+    elif mode == "Auto Contrast":
+        work = ImageOps.autocontrast(work)
+    elif mode == "Flip Horizontal":
+        work = ImageOps.mirror(work)
+
+    if abs(bright_f - 1.0) > 0.01:
+        work = ImageEnhance.Brightness(work).enhance(bright_f)
+    if abs(contrast_f - 1.0) > 0.01:
+        work = ImageEnhance.Contrast(work).enhance(contrast_f)
+    return work
+
+
+def render_auto_image_pipeline_ui(pil_orig, img_filename, key_prefix="auto_img"):
+    metrics = inspect_image_metrics(pil_orig)
+    st.success(
+        T(
+            f"🖼️ इमेज अपलोड और ऑटो-प्रोसेस हो गई है: **{img_filename}** ({metrics['width']} × {metrics['height']} px • {metrics['resolution_tier']})",
+            f"🖼️ Image uploaded & auto-processed: **{img_filename}** ({metrics['width']} × {metrics['height']} px • {metrics['resolution_tier']})",
+        )
+    )
+
+    p_c1, p_c2, p_c3, p_c4 = st.columns([1.4, 1.0, 1.0, 1.0])
+    proc_modes = [
+        "Original (Auto-Inspected)",
+        "Resize (Keep Aspect Ratio)",
+        "Grayscale",
+        "Sharpen",
+        "Edge Enhance",
+        "Smooth / Blur",
+        "Auto Contrast",
+        "Flip Horizontal",
+    ]
+    sel_mode = p_c1.selectbox(
+        T("ऑटो-प्रोसेसिंग मोड:", "Auto-Processing Mode:"),
+        proc_modes,
+        index=proc_modes.index(st.session_state.img_proc_mode) if st.session_state.img_proc_mode in proc_modes else 0,
+        key=f"{key_prefix}_mode",
+    )
+    st.session_state.img_proc_mode = sel_mode
+
+    sel_rw = p_c2.slider(
+        T("Resize Width (px):", "Resize Width (px):"),
+        128,
+        1920,
+        int(st.session_state.img_resize_w),
+        32,
+        key=f"{key_prefix}_rw",
+    )
+    st.session_state.img_resize_w = sel_rw
+
+    sel_br = p_c3.slider(
+        T("Brightness:", "Brightness:"),
+        0.5,
+        1.7,
+        float(st.session_state.img_bright),
+        0.05,
+        key=f"{key_prefix}_br",
+    )
+    st.session_state.img_bright = sel_br
+
+    sel_ct = p_c4.slider(
+        T("Contrast:", "Contrast:"),
+        0.5,
+        1.7,
+        float(st.session_state.img_contrast),
+        0.05,
+        key=f"{key_prefix}_ct",
+    )
+    st.session_state.img_contrast = sel_ct
+
+    processed_img = process_uploaded_image(
+        pil_orig,
+        mode=sel_mode,
+        resize_w=sel_rw,
+        bright_f=sel_br,
+        contrast_f=sel_ct,
+    )
+    proc_metrics = inspect_image_metrics(processed_img)
+
+    m_col1, m_col2, m_col3, m_col4 = st.columns(4)
+    m_col1.metric(T("प्रोसेस्ड आकार", "Processed Size"), f"{proc_metrics['width']}×{proc_metrics['height']}")
+    m_col2.metric(T("Dominant Channel", "Dominant Channel"), proc_metrics["dominant_channel"])
+    m_col3.metric(T("Brightness", "Brightness"), proc_metrics["brightness"])
+    m_col4.metric(T("Contrast", "Contrast"), proc_metrics["contrast"])
+
+    v_left, v_right = st.columns(2)
+    with v_left:
+        st.caption(T("मूल इमेज (Original)", "Original Image"))
+        st.image(pil_orig, use_container_width=True)
+    with v_right:
+        st.caption(T(f"प्रोसेस्ड इमेज ({sel_mode})", f"Processed Image ({sel_mode})"))
+        st.image(processed_img, use_container_width=True)
+
+    buf_dl = BytesIO()
+    processed_img.save(buf_dl, format="PNG")
+    st.download_button(
+        T("📥 प्रोसेस्ड इमेज डाउनलोड करें (.png)", "📥 Download Processed Image (.png)"),
+        data=buf_dl.getvalue(),
+        file_name=f"processed_{img_filename.rsplit('.', 1)[0]}.png",
+        mime="image/png",
+        key=f"{key_prefix}_dl_btn",
+    )
+    return processed_img
 
 
 def set_sql_editor_query(q_text):
@@ -357,7 +563,7 @@ def _compact_prompt_for_token_limit(prompt_text, max_chars=5500):
     for ln in lines:
         clean_ln = ln[:320] + ("..." if len(ln) > 320 else "")
         if total + len(clean_ln) + 1 > max_chars:
-            kept.append("... [Prompt shortened to fit token limit] ...")
+            kept.append("... [Prompt shortened to fit Groq/Provider token limit] ...")
             break
         kept.append(clean_ln)
         total += len(clean_ln) + 1
@@ -612,6 +818,243 @@ def build_all_columns_profile(df_in):
                 row_dict["Min / Max"] = ", ".join([f"{k} ({v})" for k, v in top_vals.items()])
         rows.append(row_dict)
     return pd.DataFrame(rows)
+
+
+def build_preprocessor(X_df):
+    num_cols = X_df.select_dtypes(include="number").columns.tolist()
+    cat_cols = [c for c in X_df.columns if c not in num_cols]
+    transformers = []
+    if num_cols:
+        num_pipe = Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+        ])
+        transformers.append(("num", num_pipe, num_cols))
+    if cat_cols:
+        cat_pipe = Pipeline([
+            ("imputer", SimpleImputer(strategy="most_frequent")),
+            ("ohe", OneHotEncoder(handle_unknown="ignore", max_categories=25, sparse_output=False, dtype=np.float32)),
+        ])
+        transformers.append(("cat", cat_pipe, cat_cols))
+    return ColumnTransformer(transformers=transformers, remainder="drop")
+
+
+def extract_feature_importances(pipe, X_df):
+    try:
+        prep = pipe.named_steps["prep"]
+        model = pipe.named_steps["model"]
+        if hasattr(model, "feature_importances_"):
+            raw_imps = model.feature_importances_
+        elif hasattr(model, "coef_"):
+            coef_arr = np.asarray(model.coef_)
+            raw_imps = np.mean(np.abs(coef_arr), axis=0) if coef_arr.ndim > 1 else np.abs(coef_arr)
+        else:
+            return None
+
+        feat_names = []
+        num_cols = X_df.select_dtypes(include="number").columns.tolist()
+        cat_cols = [c for c in X_df.columns if c not in num_cols]
+        if num_cols:
+            feat_names.extend([str(c) for c in num_cols])
+        if cat_cols and "cat" in prep.named_transformers_:
+            ohe = prep.named_transformers_["cat"].named_steps["ohe"]
+            feat_names.extend(list(ohe.get_feature_names_out([str(c) for c in cat_cols])))
+
+        if len(feat_names) != len(raw_imps):
+            feat_names = [f"Feature_{i}" for i in range(len(raw_imps))]
+
+        return (
+            pd.DataFrame({"Feature": feat_names, "Importance": np.round(raw_imps, 4)})
+            .sort_values("Importance", ascending=False)
+            .head(12)
+        )
+    except Exception:
+        return None
+
+
+def prepare_ml_subset(df_in, cols_needed, max_rows=35000):
+    sub = df_in[cols_needed].copy()
+    for c in sub.select_dtypes(include=["object", "string"]).columns:
+        s_txt = sub[c].astype(str)
+        if s_txt.nunique(dropna=True) > 5000:
+            top_k = s_txt.value_counts().head(50).index
+            sub[c] = s_txt.where(s_txt.isin(top_k), "__OTHER__")
+    if len(sub) > max_rows:
+        sub = sub.sample(n=max_rows, random_state=42).reset_index(drop=True)
+    return sub
+
+
+def get_regression_candidates():
+    return {
+        "Linear Regression": LinearRegression(),
+        "Ridge Regression (L2)": Ridge(alpha=1.0),
+        "Lasso Regression (L1)": Lasso(alpha=0.1, max_iter=2000),
+        "Decision Tree Regressor": DecisionTreeRegressor(max_depth=12, random_state=42),
+        "Random Forest Regressor": RandomForestRegressor(n_estimators=80, max_depth=16, n_jobs=-1, random_state=42),
+        "Extra Trees Regressor": ExtraTreesRegressor(n_estimators=80, max_depth=16, n_jobs=-1, random_state=42),
+        "Gradient Boosting Regressor": GradientBoostingRegressor(random_state=42),
+        "HistGradientBoosting Regressor": HistGradientBoostingRegressor(random_state=42),
+        "AdaBoost Regressor": AdaBoostRegressor(random_state=42),
+        "KNN Regressor": KNeighborsRegressor(n_neighbors=5),
+        "SVR (RBF)": SVR(C=1.0),
+        "MLP Regressor": MLPRegressor(hidden_layer_sizes=(64, 32), max_iter=300, random_state=42),
+    }
+
+
+def get_classification_candidates():
+    return {
+        "Logistic Regression": LogisticRegression(max_iter=500),
+        "Decision Tree Classifier": DecisionTreeClassifier(max_depth=12, random_state=42),
+        "Random Forest Classifier": RandomForestClassifier(n_estimators=80, max_depth=16, n_jobs=-1, random_state=42),
+        "Extra Trees Classifier": ExtraTreesClassifier(n_estimators=80, max_depth=16, n_jobs=-1, random_state=42),
+        "Gradient Boosting Classifier": GradientBoostingClassifier(random_state=42),
+        "HistGradientBoosting Classifier": HistGradientBoostingClassifier(random_state=42),
+        "AdaBoost Classifier": AdaBoostClassifier(random_state=42),
+        "KNN Classifier": KNeighborsClassifier(n_neighbors=5),
+        "SVC (RBF)": SVC(probability=True, random_state=42),
+        "Gaussian Naive Bayes": GaussianNB(),
+        "MLP Classifier": MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=300, random_state=42),
+    }
+
+
+def train_regression_suite(df_sub, target_col, feature_cols, selected_models, test_ratio, max_rows=35000):
+    work = prepare_ml_subset(df_sub, feature_cols + [target_col], max_rows=max_rows)
+    work[target_col] = pd.to_numeric(work[target_col], errors="coerce")
+    work = work.dropna(subset=[target_col])
+    if len(work) < 6:
+        return None, T(
+            "Regression के लिए कम से कम 6 वैध पंक्तियाँ चाहिए।",
+            "At least 6 valid rows are required for Regression.",
+        )
+
+    X = work[feature_cols]
+    y = work[target_col].astype(np.float32)
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_ratio, random_state=42)
+
+    all_cands = get_regression_candidates()
+    active_cands = {k: v for k, v in all_cands.items() if k in selected_models} or {
+        "Random Forest Regressor": all_cands["Random Forest Regressor"]
+    }
+
+    metrics_rows = []
+    trained_pipes = {}
+    for name, est in active_cands.items():
+        pipe = Pipeline([("prep", build_preprocessor(X)), ("model", est)])
+        pipe.fit(X_train, y_train)
+        preds = pipe.predict(X_test)
+        r2 = float(r2_score(y_test, preds)) if len(y_test) >= 2 else 0.0
+        mae = float(mean_absolute_error(y_test, preds))
+        rmse = float(np.sqrt(mean_squared_error(y_test, preds)))
+        cv_r2 = np.nan
+        if len(work) >= 15 and name not in ("MLP Regressor", "SVR (RBF)"):
+            try:
+                cv_folds = min(5, len(work) // 3)
+                kf = KFold(n_splits=max(2, cv_folds), shuffle=True, random_state=42)
+                cv_scores = cross_val_score(
+                    Pipeline([("prep", build_preprocessor(X)), ("model", est)]),
+                    X,
+                    y,
+                    cv=kf,
+                    scoring="r2",
+                )
+                cv_r2 = round(float(np.mean(cv_scores)), 4)
+            except Exception:
+                cv_r2 = np.nan
+        metrics_rows.append({
+            "Model": name,
+            "R2 Score": round(r2, 4),
+            "CV R2": cv_r2,
+            "MAE": round(mae, 2),
+            "RMSE": round(rmse, 2),
+        })
+        trained_pipes[name] = pipe
+
+    best_row = sorted(metrics_rows, key=lambda r: r["R2 Score"], reverse=True)[0]
+    best_name = best_row["Model"]
+    best_pipe = trained_pipes[best_name]
+    y_pred_best = best_pipe.predict(X_test)
+
+    return {
+        "task": "regression",
+        "target": target_col,
+        "features": feature_cols,
+        "leaderboard": pd.DataFrame(metrics_rows),
+        "best_name": best_name,
+        "best_pipe": best_pipe,
+        "y_test": y_test.reset_index(drop=True),
+        "y_pred": pd.Series(y_pred_best),
+        "imp_df": extract_feature_importances(best_pipe, X),
+        "X_ref": X,
+        "trained_rows": len(work),
+    }, None
+
+
+def train_classification_suite(df_sub, target_col, feature_cols, selected_models, test_ratio, max_rows=35000):
+    work = prepare_ml_subset(df_sub, feature_cols + [target_col], max_rows=max_rows)
+    work[target_col] = work[target_col].astype(str).str.strip()
+    work = work[work[target_col] != ""]
+    class_counts = work[target_col].value_counts()
+    valid_classes = class_counts[class_counts >= 2].index
+    work = work[work[target_col].isin(valid_classes)]
+
+    if len(work) < 8 or work[target_col].nunique() < 2:
+        return None, T(
+            "Classification के लिए कम से कम 2 Classes (हर में ≥2 rows) और ≥8 पंक्तियाँ चाहिए।",
+            "Classification requires at least 2 classes (≥2 rows each) and ≥8 total rows.",
+        )
+
+    X = work[feature_cols]
+    y = work[target_col]
+    strat = y if y.value_counts().min() >= 2 else None
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_ratio, random_state=42, stratify=strat)
+
+    all_cands = get_classification_candidates()
+    active_cands = {k: v for k, v in all_cands.items() if k in selected_models} or {
+        "Random Forest Classifier": all_cands["Random Forest Classifier"]
+    }
+
+    metrics_rows = []
+    trained_pipes = {}
+    for name, est in active_cands.items():
+        pipe = Pipeline([("prep", build_preprocessor(X)), ("model", est)])
+        pipe.fit(X_train, y_train)
+        preds = pipe.predict(X_test)
+        acc = float(accuracy_score(y_test, preds))
+        prec = float(precision_score(y_test, preds, average="weighted", zero_division=0))
+        rec = float(recall_score(y_test, preds, average="weighted", zero_division=0))
+        f1 = float(f1_score(y_test, preds, average="weighted", zero_division=0))
+        metrics_rows.append({
+            "Model": name,
+            "Accuracy": round(acc, 4),
+            "Accuracy %": f"{acc * 100:.1f}%",
+            "Precision": round(prec, 4),
+            "Recall": round(rec, 4),
+            "F1 Score": round(f1, 4),
+        })
+        trained_pipes[name] = pipe
+
+    best_row = sorted(metrics_rows, key=lambda r: r["Accuracy"], reverse=True)[0]
+    best_name = best_row["Model"]
+    best_pipe = trained_pipes[best_name]
+    y_pred_best = best_pipe.predict(X_test)
+    labels_list = sorted(y.unique().tolist())
+    cm = confusion_matrix(y_test, y_pred_best, labels=labels_list)
+    cls_rep_txt = classification_report(y_test, y_pred_best, zero_division=0)
+
+    return {
+        "task": "classification",
+        "target": target_col,
+        "features": feature_cols,
+        "leaderboard": pd.DataFrame(metrics_rows),
+        "best_name": best_name,
+        "best_pipe": best_pipe,
+        "labels": labels_list,
+        "cm": cm,
+        "cls_report": cls_rep_txt,
+        "imp_df": extract_feature_importances(best_pipe, X),
+        "X_ref": X,
+        "trained_rows": len(work),
+    }, None
 
 
 def render_heatmap_fig(corr_df):
@@ -1058,13 +1501,13 @@ if st.sidebar.button(T("🔄 मूल डेटा पर रीसेट क�
         st.rerun()
 
 # ==============================================================================
-# TOP HEADER & FILE UPLOADER (CSV & XLSX ONLY)
+# TOP HEADER & SHARED FILE UPLOADER (CSV, XLSX, JPG, JPEG, PNG)
 # ==============================================================================
 st.title("🤖 I'm AI Buddy")
 st.caption(
     T(
-        f"सक्रिय AI इंजन: **{selected_provider}** — Complete Data Science Studio, Data Cleaning, Feature Engineering, SQL Studio, Power BI AI & ML/Gen AI।",
-        f"Active AI Engine: **{selected_provider}** — Complete Data Science Studio, Data Cleaning, Feature Engineering, SQL Studio, Power BI AI & ML/Gen AI.",
+        f"सक्रिय AI इंजन: **{selected_provider}** — Complete Data Science Studio, Auto Image Processing, Data Cleaning, Feature Engineering, SQL Studio, Power BI AI & ML/Gen AI।",
+        f"Active AI Engine: **{selected_provider}** — Complete Data Science Studio, Auto Image Processing, Data Cleaning, Feature Engineering, SQL Studio, Power BI AI & ML/Gen AI.",
     )
 )
 
@@ -1072,14 +1515,15 @@ top_u1, top_u2 = st.columns([3, 1])
 with top_u1:
     uploaded_file = st.file_uploader(
         T(
-            "अपनी CSV या Excel (.xlsx) फ़ाइल अपलोड करें",
-            "Upload your CSV or Excel (.xlsx) file",
+            "अपनी CSV, Excel (.xlsx) या Image (.jpg, .jpeg, .png) फ़ाइल अपलोड करें (Image अपलोड करते ही ऑटो-प्रोसेस होगी)",
+            "Upload your CSV, Excel (.xlsx), or Image (.jpg, .jpeg, .png) file (Images auto-process on upload)",
         ),
-        type=["csv", "xlsx"],
+        type=["csv", "xlsx", "jpg", "jpeg", "png"],
         key="uni_file_uploader",
     )
 
 if uploaded_file is not None:
+    ext_f = uploaded_file.name.rsplit(".", 1)[-1].lower() if "." in uploaded_file.name else ""
     try:
         raw_file_bytes = uploaded_file.getvalue()
         if not raw_file_bytes:
@@ -1091,22 +1535,36 @@ if uploaded_file is not None:
             )
             st.stop()
 
-        file_sig = f"{uploaded_file.name}:{len(raw_file_bytes)}"
-        if st.session_state.uni_loaded_file != file_sig or st.session_state.uni_df is None:
-            with st.spinner(T("फ़ाइल पढ़ी जा रही है...", "Reading uploaded file...")):
-                loaded = parse_table_from_bytes(raw_file_bytes, uploaded_file.name)
-            st.session_state.uni_loaded_file = file_sig
-            st.session_state.uni_raw_df = loaded
-            st.session_state.uni_df = loaded.copy() if len(loaded) <= 50000 else loaded
-            st.session_state.da_ai_summary = None
-            st.session_state.sql_res_df = None
-            st.session_state.bi_ai_review = None
-            st.session_state.ds_ml_report = None
-            st.session_state.ds_full_ai_report = None
-            st.session_state.ds_trained_bundle = None
-            st.session_state.ds_cluster_res = None
-            st.session_state.ds_feat_rank_df = None
-            st.session_state.ds_action_log = []
+        if ext_f in ("jpg", "jpeg", "png"):
+            if st.session_state.uni_img_name != uploaded_file.name or st.session_state.uni_uploaded_img is None:
+                st.session_state.uni_img_name = uploaded_file.name
+                loaded_img = parse_image_from_bytes(raw_file_bytes)
+                st.session_state.uni_uploaded_img = loaded_img
+                st.session_state.bi_bg_img = process_uploaded_image(
+                    loaded_img,
+                    mode=st.session_state.img_proc_mode,
+                    resize_w=st.session_state.img_resize_w,
+                    bright_f=st.session_state.img_bright,
+                    contrast_f=st.session_state.img_contrast,
+                ).convert("RGBA")
+                st.session_state.bi_bg_src = f"Auto-Processed Image ({uploaded_file.name})"
+        else:
+            file_sig = f"{uploaded_file.name}:{len(raw_file_bytes)}"
+            if st.session_state.uni_loaded_file != file_sig or st.session_state.uni_df is None:
+                with st.spinner(T("फ़ाइल पढ़ी जा रही है...", "Reading uploaded file...")):
+                    loaded = parse_table_from_bytes(raw_file_bytes, uploaded_file.name)
+                st.session_state.uni_loaded_file = file_sig
+                st.session_state.uni_raw_df = loaded
+                st.session_state.uni_df = loaded.copy() if len(loaded) <= 50000 else loaded
+                st.session_state.da_ai_summary = None
+                st.session_state.sql_res_df = None
+                st.session_state.bi_ai_review = None
+                st.session_state.ds_ml_report = None
+                st.session_state.ds_full_ai_report = None
+                st.session_state.ds_trained_bundle = None
+                st.session_state.ds_cluster_res = None
+                st.session_state.ds_feat_rank_df = None
+                st.session_state.ds_action_log = []
     except Exception as exc:
         st.error(T(f"❌ फ़ाइल प्रोसेस करने में एरर आई: {exc}", f"❌ Error processing uploaded file: {exc}"))
         st.stop()
@@ -1114,10 +1572,23 @@ else:
     st.session_state.uni_loaded_file = None
     st.session_state.uni_raw_df = None
     st.session_state.uni_df = None
+    if st.session_state.uni_uploaded_img is None:
+        st.info(
+            T(
+                "📂 कृपया शुरू करने के लिए अपनी CSV, Excel या Image (JPG/PNG) फ़ाइल अपलोड करें। अभी कोई सैंपल डेटा लोड नहीं है।",
+                "📂 Please upload your CSV, Excel, or Image (JPG/PNG) file to get started. No sample dataset is preloaded.",
+            )
+        )
+        st.stop()
+
+if st.session_state.uni_uploaded_img is not None and (st.session_state.uni_df is None or st.session_state.uni_df.empty):
+    img_now = st.session_state.uni_uploaded_img
+    proc_now = render_auto_image_pipeline_ui(img_now, st.session_state.uni_img_name or "image.png", key_prefix="solo_img")
+    st.session_state.bi_bg_img = proc_now.convert("RGBA")
     st.info(
         T(
-            "📂 कृपया शुरू करने के लिए अपनी CSV या Excel (.xlsx) फ़ाइल अपलोड करें। अभी कोई सैंपल डेटा लोड नहीं है।",
-            "📂 Please upload your CSV or Excel (.xlsx) file to get started. No sample dataset is preloaded.",
+            "💡 Tabular Data Analysis, SQL, ML और Forecasting चलाने के लिए ऊपर CSV या Excel फ़ाइल भी अपलोड करें।",
+            "💡 Upload a CSV or Excel file above to run Tabular Data Analysis, SQL, ML, and Forecasting.",
         )
     )
     st.stop()
@@ -1128,16 +1599,26 @@ if active_df is None or active_df.empty:
     st.stop()
 
 with top_u2:
-    st.metric(T("सक्रिय डेटा आकार", "Active Dataset Shape"), f"{active_df.shape[0]:,} × {active_df.shape[1]}")
-    if st.button(T("📥 CSV डाउनलोड तैयार करें", "📥 Prepare CSV Download"), key="prep_top_csv_btn", use_container_width=True):
-        st.download_button(
-            T("⬇️ वर्तमान डेटा (.csv)", "⬇️ Current Dataset (.csv)"),
-            data=active_df.to_csv(index=False).encode("utf-8"),
-            file_name="im_ai_buddy_dataset.csv",
-            mime="text/csv",
-            use_container_width=True,
-            key="dl_top_csv_ready",
+    st.metric(T("सक्रिय डेटा आकार", "Active Dataset Shape"), f"{active_df.shape[0]} × {active_df.shape[1]}")
+    st.download_button(
+        T("📥 वर्तमान डेटा (.csv)", "📥 Current Dataset (.csv)"),
+        data=active_df.to_csv(index=False).encode("utf-8"),
+        file_name="im_ai_buddy_dataset.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+if st.session_state.uni_uploaded_img is not None:
+    with st.expander(
+        T(f"🖼️ ऑटो-प्रोसेस्ड इमेज: {st.session_state.uni_img_name}", f"🖼️ Auto-Processed Image: {st.session_state.uni_img_name}"),
+        expanded=True,
+    ):
+        proc_with_df = render_auto_image_pipeline_ui(
+            st.session_state.uni_uploaded_img,
+            st.session_state.uni_img_name or "image.png",
+            key_prefix="with_df_img",
         )
+        st.session_state.bi_bg_img = proc_with_df.convert("RGBA")
 
 # ==============================================================================
 # TOP NAVIGATION TABS (6 TABS: 1 TO 6)
@@ -1162,7 +1643,7 @@ with tab_da:
     da_all = active_df.columns.tolist()
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric(T("कुल पंक्तियाँ", "Total Rows"), f"{active_df.shape[0]:,}")
+    m1.metric(T("कुल पंक्तियाँ", "Total Rows"), active_df.shape[0])
     m2.metric(T("कुल कॉलम", "Total Columns"), active_df.shape[1])
     m3.metric(T("खाली सेल (Nulls)", "Missing Cells (Nulls)"), int(active_df.isna().sum().sum()))
     m4.metric(T("डुप्लीकेट पंक्तियाँ", "Duplicate Rows"), int(active_df.duplicated().sum()))
@@ -1286,68 +1767,68 @@ with tab_da:
     cols_to_show = sel_cols_da if sel_cols_da else da_all
     st.caption(
         T(
-            f"फ़िल्टर परिणाम: **{len(da_view):,}** पंक्तियाँ × **{len(cols_to_show)}** कॉलम",
-            f"Filtered Results: **{len(da_view):,}** rows × **{len(cols_to_show)}** columns",
+            f"फ़िल्टर परिणाम: **{len(da_view)}** पंक्तियाँ × **{len(cols_to_show)}** कॉलम",
+            f"Filtered Results: **{len(da_view)}** rows × **{len(cols_to_show)}** columns",
         )
     )
-    st.dataframe(da_view[cols_to_show].head(50), use_container_width=True)
+    st.dataframe(da_view[cols_to_show].head(100), use_container_width=True)
 
-    with st.expander(T("🩺 कॉलम स्वास्थ्य (Missing / Unique) और Numeric विवरण", "🩺 Column Health (Missing / Unique) & Numeric Summary"), expanded=False):
-        st.dataframe(build_all_columns_profile(da_view), use_container_width=True)
-        if da_nums:
-            st.dataframe(da_view[da_nums].describe().round(2), use_container_width=True)
+    st.subheader(T("🩺 कॉलम स्वास्थ्य (Missing / Unique) और Numeric विवरण", "🩺 Column Health (Missing / Unique) & Numeric Summary"))
+    st.dataframe(build_all_columns_profile(da_view), use_container_width=True)
+    if da_nums:
+        st.dataframe(da_view[da_nums].describe().round(2), use_container_width=True)
 
-    with st.expander(T("📐 GroupBy विश्लेषण और चार्ट", "📐 GroupBy Analysis & Chart"), expanded=False):
-        if da_all:
-            gb_c1, gb_c2, gb_c3, gb_c4 = st.columns(4)
-            gb_by = gb_c1.selectbox(T("Group By कॉलम:", "Group By Column:"), da_all, index=0, key="da_gb_by")
-            val_choices = da_nums if da_nums else da_all
-            gb_val = gb_c2.selectbox(T("Value कॉलम:", "Value Column:"), val_choices, index=0, key="da_gb_val")
-            gb_fn = gb_c3.selectbox("Function:", ["sum", "mean", "count", "max", "min"], key="da_gb_fn")
-            gb_ch = gb_c4.selectbox(T("Chart प्रकार:", "Chart Type:"), ["Bar Chart", "Line Chart"], key="da_gb_ch")
+    st.subheader(T("📐 GroupBy विश्लेषण और चार्ट", "📐 GroupBy Analysis & Chart"))
+    if da_all:
+        gb_c1, gb_c2, gb_c3, gb_c4 = st.columns(4)
+        gb_by = gb_c1.selectbox(T("Group By कॉलम:", "Group By Column:"), da_all, index=0, key="da_gb_by")
+        val_choices = da_nums if da_nums else da_all
+        gb_val = gb_c2.selectbox(T("Value कॉलम:", "Value Column:"), val_choices, index=0, key="da_gb_val")
+        gb_fn = gb_c3.selectbox("Function:", ["sum", "mean", "count", "max", "min"], key="da_gb_fn")
+        gb_ch = gb_c4.selectbox(T("Chart प्रकार:", "Chart Type:"), ["Bar Chart", "Line Chart"], key="da_gb_ch")
 
-            s_grp_1d = get_1d_series(da_view, gb_by)
-            s_val_1d = get_1d_series(da_view, gb_val)
-            gb_temp = pd.DataFrame({
-                "Group_Col": s_grp_1d.astype(str),
-                "Val_Col": pd.to_numeric(s_val_1d, errors="coerce"),
-            }).dropna(subset=["Val_Col"])
+        s_grp_1d = get_1d_series(da_view, gb_by)
+        s_val_1d = get_1d_series(da_view, gb_val)
+        gb_temp = pd.DataFrame({
+            "Group_Col": s_grp_1d.astype(str),
+            "Val_Col": pd.to_numeric(s_val_1d, errors="coerce"),
+        }).dropna(subset=["Val_Col"])
 
-            if not gb_temp.empty:
-                out_col_name = f"{gb_fn}_{gb_val}"
-                grp_tbl = (
-                    gb_temp.groupby("Group_Col")["Val_Col"]
-                    .agg(gb_fn)
-                    .reset_index()
-                    .sort_values(by="Val_Col", ascending=False)
+        if not gb_temp.empty:
+            out_col_name = f"{gb_fn}_{gb_val}"
+            grp_tbl = (
+                gb_temp.groupby("Group_Col")["Val_Col"]
+                .agg(gb_fn)
+                .reset_index()
+                .sort_values(by="Val_Col", ascending=False)
+            )
+            grp_tbl.columns = [str(gb_by), out_col_name]
+
+            g_left, g_right = st.columns([1.1, 1.3])
+            with g_left:
+                st.dataframe(grp_tbl, use_container_width=True)
+            with g_right:
+                fig_gb, ax_gb = plt.subplots(figsize=(6.2, 3.8), dpi=120)
+                plot_top = grp_tbl.head(10)
+                if gb_ch == "Bar Chart":
+                    ax_gb.bar(plot_top[str(gb_by)], plot_top[out_col_name], color="#2563EB", alpha=0.85, edgecolor="white")
+                else:
+                    ax_gb.plot(plot_top[str(gb_by)], plot_top[out_col_name], marker="o", linewidth=2.2, color="#0F766E")
+                ax_gb.set_title(f"{gb_fn.upper()}({gb_val}) by {gb_by}", fontsize=10.5, fontweight="bold")
+                plt.xticks(rotation=30, ha="right")
+                ax_gb.grid(True, linestyle="--", alpha=0.3)
+                ax_gb.spines["top"].set_visible(False)
+                ax_gb.spines["right"].set_visible(False)
+                plt.tight_layout()
+                st.pyplot(fig_gb, use_container_width=True)
+                plt.close(fig_gb)
+        else:
+            st.info(
+                T(
+                    f"'{gb_val}' कॉलम में Numeric डेटा नहीं मिला; 'count' चुनकर या दूसरा कॉलम चुनकर देखें।",
+                    f"No numeric data found in '{gb_val}'; try selecting 'count' or another column.",
                 )
-                grp_tbl.columns = [str(gb_by), out_col_name]
-
-                g_left, g_right = st.columns([1.1, 1.3])
-                with g_left:
-                    st.dataframe(grp_tbl, use_container_width=True)
-                with g_right:
-                    fig_gb, ax_gb = plt.subplots(figsize=(6.2, 3.8), dpi=120)
-                    plot_top = grp_tbl.head(10)
-                    if gb_ch == "Bar Chart":
-                        ax_gb.bar(plot_top[str(gb_by)], plot_top[out_col_name], color="#2563EB", alpha=0.85, edgecolor="white")
-                    else:
-                        ax_gb.plot(plot_top[str(gb_by)], plot_top[out_col_name], marker="o", linewidth=2.2, color="#0F766E")
-                    ax_gb.set_title(f"{gb_fn.upper()}({gb_val}) by {gb_by}", fontsize=10.5, fontweight="bold")
-                    plt.xticks(rotation=30, ha="right")
-                    ax_gb.grid(True, linestyle="--", alpha=0.3)
-                    ax_gb.spines["top"].set_visible(False)
-                    ax_gb.spines["right"].set_visible(False)
-                    plt.tight_layout()
-                    st.pyplot(fig_gb, use_container_width=True)
-                    plt.close(fig_gb)
-            else:
-                st.info(
-                    T(
-                        f"'{gb_val}' कॉलम में Numeric डेटा नहीं मिला; 'count' चुनकर या दूसरा कॉलम चुनकर देखें।",
-                        f"No numeric data found in '{gb_val}'; try selecting 'count' or another column.",
-                    )
-                )
+            )
 
     if st.button(T("🤖 AI से Data Analysis रिपोर्ट जनरेट करें", "🤖 Generate AI Data Analysis Report"), key="da_ai_btn"):
         local_rep = build_local_stats_summary(da_view)
@@ -1502,7 +1983,7 @@ with tab_pbi:
 
     p_cfg1, p_cfg2, p_cfg3, p_cfg4 = st.columns([1.2, 1.2, 1.2, 1.4])
     with p_cfg1:
-        bi_chart_count = st.slider(T("चार्ट्स की संख्या:", "Number of Charts:"), 1, 9, 2, key="bi_num_charts")
+        bi_chart_count = st.slider(T("चार्ट्स की संख्या:", "Number of Charts:"), 1, 9, 4, key="bi_num_charts")
     with p_cfg2:
         bi_top_n = st.slider(T("Top N कैटेगरी:", "Top N Categories:"), 3, 15, 7, key="bi_topn")
     with p_cfg3:
@@ -1521,12 +2002,12 @@ with tab_pbi:
                 st.session_state.bi_bg_src = nsrc
             st.rerun()
 
-    with st.expander(T("✏️ Power BI डेटा सेल एडिट करें (Top 200 Rows Safe Mode)", "✏️ Edit Power BI Data Cells (Top 200 Rows Safe Mode)"), expanded=False):
-        edit_slice = active_df.head(200).copy()
+    with st.expander(T("✏️ Power BI डेटा सेल एडिट करें (Top 500 Rows Safe Mode)", "✏️ Edit Power BI Data Cells (Top 500 Rows Safe Mode)"), expanded=False):
+        edit_slice = active_df.head(500).copy()
         edited_bi_grid = st.data_editor(edit_slice, num_rows="dynamic", use_container_width=True, key="bi_grid_edit")
         if st.button(T("💾 एडिट किया हुआ डेटा सेव करें", "💾 Save Edited Data"), key="bi_save_grid"):
-            if len(active_df) > 200:
-                st.session_state.uni_df = pd.concat([edited_bi_grid, active_df.iloc[200:]], ignore_index=True)
+            if len(active_df) > 500:
+                st.session_state.uni_df = pd.concat([edited_bi_grid, active_df.iloc[500:]], ignore_index=True)
             else:
                 st.session_state.uni_df = edited_bi_grid
             st.rerun()
@@ -1686,7 +2167,7 @@ with tab_ds:
 
     with st.expander(
         T("📦 Data Science Function & Algorithm Box (सभी उपलब्ध टूल्स की सूची)", "📦 Data Science Function & Algorithm Box (All Available Tools)"),
-        expanded=False,
+        expanded=True,
     ):
         all_fn_lbl = "All Functions (Show All)" if is_en() else "All Functions (सभी एक साथ)"
         cat_box_sel = st.selectbox(
@@ -1734,7 +2215,7 @@ with tab_ds:
             "🧹 Cleaning, Type Casting, Outlier Clipping & Custom Column/Formula",
             "🧹 Cleaning, Type Casting, Outlier Clipping & Custom Column/Formula",
         ),
-        expanded=False,
+        expanded=True,
     ):
         cl_t1, cl_t2, cl_t3 = st.columns(3)
 
@@ -1748,6 +2229,7 @@ with tab_ds:
                     "Mean (Numeric)",
                     "Mode / Most Frequent",
                     "Constant Value",
+                    "KNN Imputer (Numeric)",
                     "Drop Missing Rows",
                     "Drop Duplicates",
                     "Trim Text Spaces",
@@ -1765,6 +2247,11 @@ with tab_ds:
                         tmp[c] = get_1d_series(tmp, c).apply(lambda x: x.strip() if isinstance(x, str) else x)
                 elif imp_method == "Drop Missing Rows":
                     tmp = tmp.dropna(subset=imp_cols if imp_cols else None).reset_index(drop=True)
+                elif imp_method == "KNN Imputer (Numeric)" and HAS_SKLEARN:
+                    num_c = [c for c in (imp_cols or ds_nums) if pd.api.types.is_numeric_dtype(tmp[c])]
+                    if num_c:
+                        knn_imp = KNNImputer(n_neighbors=5)
+                        tmp[num_c] = knn_imp.fit_transform(tmp[num_c])
                 else:
                     target_c = imp_cols if imp_cols else ds_all
                     for c in target_c:
@@ -1865,117 +2352,565 @@ with tab_ds:
                     log_ds_action(f"Dropped Columns: {drop_c_sel}")
                     st.rerun()
 
-    with st.expander(T("🔮 ML & Predictive Modeling Studio (On-Demand Load)", "🔮 ML & Predictive Modeling Studio (On-Demand Load)"), expanded=False):
-        if st.button(T("⚡ ML Studio मॉड्यूल लोड करें", "⚡ Load ML Studio Module"), key="ds_load_ml_btn"):
-            st.session_state["ds_ml_loaded"] = True
+    st.subheader("⚙️ 2. Feature Engineering, Scaling, Encoding & PCA")
+    with st.expander("🧬 Transform Features (Log, Scaling, Encoding, Binning, Date Parts, PCA)", expanded=False):
+        if HAS_SKLEARN:
+            fe_c1, fe_c2, fe_c3 = st.columns(3)
+            with fe_c1:
+                st.markdown("**Numeric Transform / Scaling**")
+                fe_num_col = st.selectbox(T("Numeric कॉलम:", "Numeric Column:"), ds_nums if ds_nums else ds_all, key="ds_fe_num_col")
+                fe_num_op = st.selectbox(
+                    "Transformation:",
+                    [
+                        "StandardScaler (z-score)",
+                        "MinMaxScaler (0 to 1)",
+                        "RobustScaler (IQR)",
+                        "Log1p Transform (log(1+x))",
+                        "PowerTransformer (Yeo-Johnson)",
+                        "Quantile Bins (4 Quartiles)",
+                    ],
+                    key="ds_fe_num_op",
+                )
+                if st.button(T("⚡ Feature लागू करें", "⚡ Apply Feature Transform"), key="ds_fe_num_btn") and ds_nums:
+                    tmp = active_df.copy()
+                    s_v = pd.to_numeric(get_1d_series(tmp, fe_num_col), errors="coerce")
+                    arr_2d = s_v.fillna(s_v.median()).to_numpy().reshape(-1, 1)
+                    out_n = f"{fe_num_col}_fe"
+                    if fe_num_op.startswith("StandardScaler"):
+                        tmp[out_n] = StandardScaler().fit_transform(arr_2d).ravel()
+                    elif fe_num_op.startswith("MinMaxScaler"):
+                        tmp[out_n] = MinMaxScaler().fit_transform(arr_2d).ravel()
+                    elif fe_num_op.startswith("RobustScaler"):
+                        tmp[out_n] = RobustScaler().fit_transform(arr_2d).ravel()
+                    elif fe_num_op.startswith("Log1p"):
+                        tmp[out_n] = np.log1p(np.clip(s_v, a_min=0, a_max=None))
+                    elif fe_num_op.startswith("PowerTransformer"):
+                        tmp[out_n] = PowerTransformer().fit_transform(arr_2d).ravel()
+                    elif fe_num_op.startswith("Quantile Bins"):
+                        tmp[out_n] = pd.qcut(s_v, q=4, labels=["Q1", "Q2", "Q3", "Q4"], duplicates="drop").astype(str)
+                    st.session_state.uni_df = tmp
+                    log_ds_action(f"Feature Eng: {fe_num_op} on '{fe_num_col}' -> '{out_n}'")
+                    st.rerun()
 
-        if st.session_state.get("ds_ml_loaded"):
-            from sklearn.compose import ColumnTransformer
-            from sklearn.ensemble import (
-                AdaBoostClassifier, AdaBoostRegressor, ExtraTreesClassifier, ExtraTreesRegressor,
-                GradientBoostingClassifier, GradientBoostingRegressor, HistGradientBoostingClassifier,
-                HistGradientBoostingRegressor, RandomForestClassifier, RandomForestRegressor,
-            )
-            from sklearn.impute import SimpleImputer
-            from sklearn.linear_model import Lasso, LinearRegression, LogisticRegression, Ridge
-            from sklearn.metrics import (
-                accuracy_score, classification_report, confusion_matrix, f1_score,
-                mean_absolute_error, mean_squared_error, precision_score, r2_score, recall_score,
-            )
-            from sklearn.model_selection import train_test_split
-            from sklearn.naive_bayes import GaussianNB
-            from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
-            from sklearn.neural_network import MLPClassifier, MLPRegressor
-            from sklearn.pipeline import Pipeline
-            from sklearn.preprocessing import OneHotEncoder, StandardScaler
-            from sklearn.svm import SVC, SVR
-            from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+            with fe_c2:
+                st.markdown("**Categorical Encoding / Date Parts**")
+                fe_cat_col = st.selectbox(T("Category/Date कॉलम:", "Category/Date Column:"), ds_cats if ds_cats else ds_all, key="ds_fe_cat_col")
+                fe_cat_op = st.selectbox(
+                    "Encoding / Extraction:",
+                    ["Ordinal Codes (0, 1, 2...)", "Frequency Encoding (Count)", "Extract Year / Month / Day"],
+                    key="ds_fe_cat_op",
+                )
+                if st.button(T("🏷️ Encode / Extract करें", "🏷️ Encode / Extract"), key="ds_fe_cat_btn"):
+                    tmp = active_df.copy()
+                    s_ct = get_1d_series(tmp, fe_cat_col)
+                    if fe_cat_op.startswith("Ordinal"):
+                        codes, _ = pd.factorize(s_ct.astype(str))
+                        tmp[f"{fe_cat_col}_code"] = codes
+                    elif fe_cat_op.startswith("Frequency"):
+                        vc_map = s_ct.astype(str).value_counts()
+                        tmp[f"{fe_cat_col}_freq"] = s_ct.astype(str).map(vc_map)
+                    elif fe_cat_op.startswith("Extract"):
+                        dt_s = pd.to_datetime(s_ct, errors="coerce")
+                        if dt_s.notna().sum() > 0:
+                            tmp[f"{fe_cat_col}_year"] = dt_s.dt.year
+                            tmp[f"{fe_cat_col}_month"] = dt_s.dt.month
+                            tmp[f"{fe_cat_col}_day"] = dt_s.dt.day
+                    st.session_state.uni_df = tmp
+                    log_ds_action(f"Feature Eng: {fe_cat_op} on '{fe_cat_col}'")
+                    st.rerun()
 
-            ml_c1, ml_c2, ml_c3, ml_c4 = st.columns([1.2, 1.2, 1.5, 1.0])
-            with ml_c1:
-                ml_task = st.selectbox(T("Prediction प्रकार चुनें:", "Select Prediction Task:"), ["Regression (Numeric)", "Classification (Category)"], key="ds_ml_task")
-            with ml_c2:
-                tgt_opts = ds_nums if ml_task.startswith("Regression") and ds_nums else ([c for c in ds_all if 1 < active_df[c].nunique(dropna=True) <= 25] or ds_all)
-                ml_target = st.selectbox(T("Target कॉलम:", "Target Column:"), tgt_opts, key="ds_ml_target")
-            with ml_c3:
-                feat_cands = [c for c in ds_all if c != ml_target]
-                ml_features = st.multiselect(T("Feature कॉलम्स (X):", "Feature Columns (X):"), feat_cands, default=feat_cands[: min(4, len(feat_cands))], key="ds_ml_feats")
-            with ml_c4:
-                ml_max_rows = st.number_input("Max Rows:", min_value=500, max_value=100000, value=15000, step=1000, key="ds_ml_max_rows")
-
-            algo_list = (
-                ["Linear Regression", "Ridge Regression", "Random Forest Regressor", "Gradient Boosting Regressor", "HistGradientBoosting Regressor"]
-                if ml_task.startswith("Regression")
-                else ["Logistic Regression", "Random Forest Classifier", "Gradient Boosting Classifier", "Gaussian Naive Bayes", "MLP Classifier"]
-            )
-            chosen_algos = st.multiselect(T("Algorithms चुनें:", "Select Algorithms:"), algo_list, default=algo_list[:2], key="ds_chosen_algos")
-
-            if st.button(T("🚀 मॉडल ट्रेन करें", "🚀 Train Models"), type="primary", key="ds_train_btn") and ml_features and chosen_algos:
-                work = active_df[ml_features + [ml_target]].copy()
-                if len(work) > int(ml_max_rows):
-                    work = work.sample(n=int(ml_max_rows), random_state=42)
-                num_f = work[ml_features].select_dtypes(include="number").columns.tolist()
-                cat_f = [c for c in ml_features if c not in num_f]
-                parts = []
-                if num_f:
-                    parts.append(("num", Pipeline([("imp", SimpleImputer(strategy="median")), ("sc", StandardScaler())]), num_f))
-                if cat_f:
-                    parts.append(("cat", Pipeline([("imp", SimpleImputer(strategy="most_frequent")), ("ohe", OneHotEncoder(handle_unknown="ignore", max_categories=20, sparse_output=False))]), cat_f))
-                prep = ColumnTransformer(parts)
-
-                reg_map = {
-                    "Linear Regression": LinearRegression(),
-                    "Ridge Regression": Ridge(alpha=1.0),
-                    "Random Forest Regressor": RandomForestRegressor(n_estimators=50, max_depth=12, random_state=42),
-                    "Gradient Boosting Regressor": GradientBoostingRegressor(random_state=42),
-                    "HistGradientBoosting Regressor": HistGradientBoostingRegressor(random_state=42),
-                }
-                clf_map = {
-                    "Logistic Regression": LogisticRegression(max_iter=300),
-                    "Random Forest Classifier": RandomForestClassifier(n_estimators=50, max_depth=12, random_state=42),
-                    "Gradient Boosting Classifier": GradientBoostingClassifier(random_state=42),
-                    "Gaussian Naive Bayes": GaussianNB(),
-                    "MLP Classifier": MLPClassifier(hidden_layer_sizes=(64, 32), max_iter=250, random_state=42),
-                }
-
-                if ml_task.startswith("Regression"):
-                    work[ml_target] = pd.to_numeric(work[ml_target], errors="coerce")
-                    work = work.dropna(subset=[ml_target])
-                    if len(work) >= 8:
-                        X_tr, X_te, y_tr, y_te = train_test_split(work[ml_features], work[ml_target].astype(float), test_size=0.25, random_state=42)
-                        rows_m = []
-                        for nm in chosen_algos:
-                            est = reg_map[nm]
-                            p = Pipeline([("prep", prep), ("m", est)])
-                            p.fit(X_tr, y_tr)
-                            pr = p.predict(X_te)
-                            rows_m.append({"Model": nm, "R2": round(float(r2_score(y_te, pr)), 4), "MAE": round(float(mean_absolute_error(y_te, pr)), 2), "RMSE": round(float(np.sqrt(mean_squared_error(y_te, pr))), 2)})
-                        st.dataframe(pd.DataFrame(rows_m), use_container_width=True)
+            with fe_c3:
+                st.markdown("**PCA Dimensionality Reduction**")
+                if len(ds_nums) >= 2:
+                    pca_cols = st.multiselect(T("PCA Numeric कॉलम्स:", "PCA Numeric Columns:"), ds_nums, default=ds_nums[: min(4, len(ds_nums))], key="ds_pca_cols")
+                    n_comp = st.slider("Components:", 1, min(4, len(pca_cols) if pca_cols else 2), min(2, len(pca_cols) if pca_cols else 2), key="ds_pca_n")
+                    if st.button(T("🧭 PCA जोड़ें", "🧭 Add PCA Features"), key="ds_pca_btn") and len(pca_cols) >= n_comp:
+                        tmp = active_df.copy()
+                        mat_p = tmp[pca_cols].apply(pd.to_numeric, errors="coerce")
+                        valid_p = mat_p.notna().all(axis=1)
+                        if valid_p.sum() >= n_comp:
+                            sc_p = StandardScaler().fit_transform(mat_p.loc[valid_p])
+                            pca_m = PCA(n_components=n_comp, random_state=42)
+                            comps = pca_m.fit_transform(sc_p)
+                            for i in range(n_comp):
+                                col_p_name = f"PCA_{i + 1}"
+                                tmp[col_p_name] = np.nan
+                                tmp.loc[valid_p, col_p_name] = comps[:, i]
+                            st.session_state.uni_df = tmp
+                            ev_str = ", ".join([f"PC{i+1}: {r*100:.1f}%" for i, r in enumerate(pca_m.explained_variance_ratio_)])
+                            log_ds_action(f"PCA Added ({ev_str})")
+                            st.rerun()
                 else:
-                    work[ml_target] = work[ml_target].astype(str)
-                    vc = work[ml_target].value_counts()
-                    work = work[work[ml_target].isin(vc[vc >= 2].index)]
-                    if len(work) >= 8 and work[ml_target].nunique() >= 2:
-                        X_tr, X_te, y_tr, y_te = train_test_split(work[ml_features], work[ml_target], test_size=0.25, random_state=42)
-                        rows_m = []
-                        for nm in chosen_algos:
-                            est = clf_map[nm]
-                            p = Pipeline([("prep", prep), ("m", est)])
-                            p.fit(X_tr, y_tr)
-                            pr = p.predict(X_te)
-                            rows_m.append({"Model": nm, "Accuracy": round(float(accuracy_score(y_te, pr)), 4), "F1": round(float(f1_score(y_te, pr, average="weighted", zero_division=0)), 4)})
-                        st.dataframe(pd.DataFrame(rows_m), use_container_width=True)
+                    st.info(T("PCA के लिए कम से कम 2 Numeric कॉलम चाहिए।", "At least 2 numeric columns are required for PCA."))
 
-    with st.expander(T("📋 One-Click AI Report (पूरे डेटा का उत्तर)", "📋 One-Click AI Report (Complete Dataset Summary)"), expanded=False):
-        if st.button(T("⚡ One-Click AI Report जनरेट करें", "⚡ Generate One-Click AI Report"), type="primary", key="ds_one_click_report_btn"):
-            local_summary = build_local_stats_summary(active_df)
-            p_rep = (
-                ("Write a concise 4-point Data Analysis & Action summary in English:\n" if is_en() else "इस डेटासेट की संक्षिप्त रिपोर्ट और अगले कदम हिंदी में लिखो:\n")
-                + local_summary[:1800]
+    st.subheader(T("🔮 3. Predictive Modeling Studio (सभी Supervised Algorithms)", "🔮 3. Predictive Modeling Studio (All Supervised Algorithms)"))
+    if not HAS_SKLEARN:
+        st.warning(
+            T(
+                "असली ML Prediction मॉडल चलाने के लिए `scikit-learn` इंस्टॉल करें: `pip install scikit-learn`",
+                "Install `scikit-learn` to run ML prediction models: `pip install scikit-learn`",
             )
-            with st.spinner(T("रिपोर्ट बन रही है...", "Generating report...")):
-                rep_ans, rep_err = call_ai_provider(ai_config, p_rep)
-            st.session_state.ds_full_ai_report = rep_ans if rep_ans else f"{local_summary}\n\n*(AI Note: {rep_err})*"
+        )
+    else:
+        ml_c1, ml_c2, ml_c3, ml_c4, ml_c5 = st.columns([1.2, 1.2, 1.5, 0.9, 1.0])
+        with ml_c1:
+            ml_task = st.selectbox(T("Prediction प्रकार चुनें:", "Select Prediction Task:"), ["Regression (Numeric)", "Classification (Category)"], key="ds_ml_task")
+        with ml_c2:
+            if ml_task.startswith("Regression"):
+                tgt_opts = ds_nums if ds_nums else ds_all
+            else:
+                tgt_opts = [c for c in ds_all if 1 < active_df[c].nunique(dropna=True) <= 25] or ds_all
+            ml_target = st.selectbox(T("Target कॉलम:", "Target Column:"), tgt_opts, key="ds_ml_target")
+        with ml_c3:
+            safe_feat_cands = [
+                c for c in ds_all
+                if c != ml_target and not (not pd.api.types.is_numeric_dtype(active_df[c]) and active_df[c].nunique(dropna=True) > 200)
+            ]
+            feat_cands = safe_feat_cands if safe_feat_cands else [c for c in ds_all if c != ml_target]
+            ml_features = st.multiselect(
+                T("Feature कॉलम्स (X):", "Feature Columns (X):"),
+                feat_cands,
+                default=feat_cands[: min(5, len(feat_cands))],
+                key="ds_ml_feats",
+            )
+        with ml_c4:
+            ml_test_sz = st.slider("Test Size:", 0.15, 0.40, 0.25, 0.05, key="ds_ml_test")
+        with ml_c5:
+            ml_max_rows = st.number_input("Max Rows (RAM Safe):", min_value=1000, max_value=200000, value=35000, step=5000, key="ds_ml_max_rows")
+
+        if ml_task.startswith("Regression"):
+            avail_algos = list(get_regression_candidates().keys())
+            def_algos = ["Linear Regression", "Random Forest Regressor", "Gradient Boosting Regressor"]
+        else:
+            avail_algos = list(get_classification_candidates().keys())
+            def_algos = ["Logistic Regression", "Random Forest Classifier", "Gradient Boosting Classifier"]
+
+        chosen_algos = st.multiselect(
+            T("ट्रेन करने के लिए Algorithms चुनें (List/Box):", "Select Algorithms to Train (List/Box):"),
+            avail_algos,
+            default=def_algos,
+            key="ds_chosen_algos",
+        )
+
+        if st.button(T("🚀 चुने हुए मॉडल ट्रेन करें और तुलना देखें", "🚀 Train Selected Models & Compare"), type="primary", key="ds_train_btn"):
+            if not ml_features:
+                st.error(T("कृपया कम से कम 1 Feature कॉलम चुनें।", "Please select at least 1 feature column."))
+            elif not chosen_algos:
+                st.error(T("कृपया कम से कम 1 Algorithm चुनें।", "Please select at least 1 algorithm."))
+            else:
+                with st.spinner(T("मॉडल ट्रेन हो रहे हैं...", "Training models...")):
+                    if ml_task.startswith("Regression"):
+                        res_b, err_b = train_regression_suite(
+                            active_df, ml_target, ml_features, chosen_algos, ml_test_sz, max_rows=int(ml_max_rows)
+                        )
+                    else:
+                        res_b, err_b = train_classification_suite(
+                            active_df, ml_target, ml_features, chosen_algos, ml_test_sz, max_rows=int(ml_max_rows)
+                        )
+                if err_b:
+                    st.error(err_b)
+                else:
+                    st.session_state.ds_trained_bundle = res_b
+                    log_ds_action(f"Trained {ml_task}: Best='{res_b['best_name']}' on target '{ml_target}'")
+
+        bundle = st.session_state.ds_trained_bundle
+        if bundle is not None:
+            st.success(
+                T(
+                    f"सर्वश्रेष्ठ मॉडल चुना गया: **{bundle['best_name']}** (ट्रेन किया गया डेटा: `{bundle.get('trained_rows', len(active_df)):,}` पंक्तियाँ)",
+                    f"Best Model Selected: **{bundle['best_name']}** (Trained on `{bundle.get('trained_rows', len(active_df)):,}` rows)",
+                )
+            )
+            m_left, m_right = st.columns([1.15, 1.25])
+            with m_left:
+                st.markdown(T("**Model Leaderboard (तुलना)**", "**Model Leaderboard (Comparison)**"))
+                st.dataframe(bundle["leaderboard"], use_container_width=True)
+                if bundle.get("imp_df") is not None and not bundle["imp_df"].empty:
+                    st.markdown("**Top Feature Importances**")
+                    st.dataframe(bundle["imp_df"], use_container_width=True)
+
+            with m_right:
+                if bundle["task"] == "regression":
+                    fig_p, ax_p = plt.subplots(figsize=(6.0, 3.8), dpi=120)
+                    ax_p.scatter(bundle["y_test"], bundle["y_pred"], color="#2563EB", alpha=0.8, edgecolors="white")
+                    mn_v = min(bundle["y_test"].min(), bundle["y_pred"].min())
+                    mx_v = max(bundle["y_test"].max(), bundle["y_pred"].max())
+                    ax_p.plot([mn_v, mx_v], [mn_v, mx_v], linestyle="--", color="#DC2626")
+                    ax_p.set_xlabel(f"Actual {bundle['target']}")
+                    ax_p.set_ylabel(f"Predicted {bundle['target']}")
+                    ax_p.set_title("Actual vs Predicted", fontsize=10.5, fontweight="bold")
+                    ax_p.grid(True, linestyle="--", alpha=0.3)
+                    plt.tight_layout()
+                    st.pyplot(fig_p, use_container_width=True)
+                    plt.close(fig_p)
+                else:
+                    cm_arr = bundle["cm"]
+                    lbls = bundle["labels"]
+                    fig_cm, ax_cm = plt.subplots(figsize=(5.5, 3.8), dpi=120)
+                    ax_cm.imshow(cm_arr, cmap="Blues")
+                    ax_cm.set_xticks(np.arange(len(lbls)))
+                    ax_cm.set_yticks(np.arange(len(lbls)))
+                    ax_cm.set_xticklabels(lbls, rotation=25, ha="right", fontsize=8)
+                    ax_cm.set_yticklabels(lbls, fontsize=8)
+                    for i in range(cm_arr.shape[0]):
+                        for j in range(cm_arr.shape[1]):
+                            ax_cm.text(j, i, str(cm_arr[i, j]), ha="center", va="center", color="#111827", fontweight="bold")
+                    ax_cm.set_xlabel("Predicted")
+                    ax_cm.set_ylabel("Actual")
+                    ax_cm.set_title("Confusion Matrix", fontsize=10.5, fontweight="bold")
+                    plt.tight_layout()
+                    st.pyplot(fig_cm, use_container_width=True)
+                    plt.close(fig_cm)
+                    if bundle.get("cls_report"):
+                        with st.expander("📄 Classification Report (Precision / Recall / F1)", expanded=False):
+                            st.text(bundle["cls_report"])
+
+            st.markdown(T("#### 🎯 Live Prediction (नए इनपुट पर अनुमान निकालें)", "#### 🎯 Live Prediction (Predict on New Input)"))
+            X_ref = bundle["X_ref"]
+            inp_dict = {}
+            pred_cols_ui = st.columns(min(3, len(bundle["features"])))
+            for idx_f, fc_name in enumerate(bundle["features"]):
+                ui_b = pred_cols_ui[idx_f % len(pred_cols_ui)]
+                s_ref = X_ref[fc_name]
+                if pd.api.types.is_numeric_dtype(s_ref):
+                    med_v = float(pd.to_numeric(s_ref, errors="coerce").median())
+                    if np.isnan(med_v):
+                        med_v = 0.0
+                    inp_dict[fc_name] = ui_b.number_input(f"{fc_name}:", value=med_v, key=f"pred_in_{fc_name}")
+                else:
+                    opts_c = sorted(s_ref.dropna().astype(str).unique().tolist()) or ["Unknown"]
+                    inp_dict[fc_name] = ui_b.selectbox(f"{fc_name}:", opts_c, key=f"pred_sel_{fc_name}")
+
+            if st.button(T("🔮 Predict करें", "🔮 Run Prediction"), key="ds_do_predict_btn"):
+                one_row_df = pd.DataFrame([inp_dict])
+                p_out = bundle["best_pipe"].predict(one_row_df)[0]
+                if bundle["task"] == "regression":
+                    val_f = float(p_out)
+                    st.metric(
+                        f"Predicted {bundle['target']}",
+                        f"{val_f:,.2f}",
+                        delta=f"K: {val_f/1e3:,.2f}K | L: {val_f/1e5:,.2f}L",
+                    )
+                else:
+                    st.metric(f"Predicted {bundle['target']}", str(p_out))
+                    if hasattr(bundle["best_pipe"].named_steps["model"], "predict_proba"):
+                        probs = bundle["best_pipe"].predict_proba(one_row_df)[0]
+                        cls_list = bundle["best_pipe"].named_steps["model"].classes_
+                        prob_df = pd.DataFrame({
+                            "Class": [str(c) for c in cls_list],
+                            "Probability": [round(float(pr) * 100, 2) for pr in probs],
+                        }).sort_values("Probability", ascending=False)
+                        st.dataframe(prob_df, use_container_width=True)
+
+        with st.expander("🧩 Clustering & Anomaly Detection (K-Means, Agglomerative, DBSCAN, Isolation Forest)", expanded=False):
+            if len(ds_nums) >= 2:
+                cl_c1, cl_c2, cl_c3 = st.columns([2, 1.2, 1])
+                cl_cols = cl_c1.multiselect(T("Numeric कॉलम्स:", "Numeric Columns:"), ds_nums, default=ds_nums[: min(3, len(ds_nums))], key="ds_km_cols")
+                cl_algo = cl_c2.selectbox(
+                    T("Algorithm चुनें:", "Select Algorithm:"),
+                    ["K-Means Clustering", "Agglomerative Clustering", "DBSCAN Clustering", "Isolation Forest (Anomaly)"],
+                    key="ds_cl_algo",
+                )
+                k_val = cl_c3.slider("Clusters (K):", 2, 6, 3, key="ds_km_k")
+                if st.button("🧩 Run Clustering / Anomaly", key="ds_km_btn") and len(cl_cols) >= 2:
+                    km_sub = active_df[cl_cols].apply(pd.to_numeric, errors="coerce")
+                    valid_df_km = km_sub[km_sub.notna().all(axis=1)]
+                    if len(valid_df_km) > 15000:
+                        valid_df_km = valid_df_km.sample(n=15000, random_state=42)
+                    if len(valid_df_km) >= k_val:
+                        scaled_arr = StandardScaler().fit_transform(valid_df_km)
+                        if cl_algo == "K-Means Clustering":
+                            labels_km = KMeans(n_clusters=k_val, random_state=42, n_init=10).fit_predict(scaled_arr)
+                        elif cl_algo == "Agglomerative Clustering":
+                            labels_km = AgglomerativeClustering(n_clusters=k_val).fit_predict(scaled_arr)
+                        elif cl_algo == "DBSCAN Clustering":
+                            labels_km = DBSCAN(eps=0.8, min_samples=5).fit_predict(scaled_arr)
+                        else:
+                            labels_km = IsolationForest(contamination=0.05, random_state=42).fit_predict(scaled_arr)
+
+                        res_km = valid_df_km.copy()
+                        res_km["Cluster_Or_Flag"] = labels_km
+                        st.session_state.ds_cluster_res = res_km.groupby("Cluster_Or_Flag").agg(["count", "mean"]).round(2)
+                        if len(set(labels_km)) > 1 and cl_algo != "Isolation Forest (Anomaly)":
+                            try:
+                                sil_v = silhouette_score(scaled_arr, labels_km)
+                                st.caption(f"Silhouette Score: `{sil_v:.4f}`")
+                            except Exception:
+                                pass
+                        log_ds_action(f"{cl_algo} on {cl_cols}")
+
+                if st.session_state.ds_cluster_res is not None:
+                    st.dataframe(st.session_state.ds_cluster_res, use_container_width=True)
+            else:
+                st.info(T("Clustering के लिए कम से कम 2 Numeric कॉलम चाहिए।", "At least 2 numeric columns are required for clustering."))
+
+    st.divider()
+
+    st.subheader(T("📑 4. सभी कॉलम्स की Data Science प्रोफ़ाइल और चार्ट्स", "📑 4. All-Columns Data Science Profile & Visuals"))
+    st.dataframe(build_all_columns_profile(active_df), use_container_width=True)
+
+    vc_row1_l, vc_row1_r = st.columns(2)
+    with vc_row1_l:
+        st.markdown(T("**1. सभी Numeric कॉलम्स — Correlation Matrix & Heatmap**", "**1. All Numeric Columns — Correlation Matrix & Heatmap**"))
+        if len(ds_nums) >= 2:
+            corr_df = active_df[ds_nums].corr().round(3)
+            st.dataframe(corr_df, use_container_width=True)
+            fig_hm = render_heatmap_fig(corr_df)
+            st.pyplot(fig_hm, use_container_width=True)
+            plt.close(fig_hm)
+        else:
+            st.info(T("Heatmap के लिए कम से कम 2 Numeric कॉलम चाहिए।", "At least 2 numeric columns are required for Heatmap."))
+
+    with vc_row1_r:
+        st.markdown(T("**2. किसी भी Numeric कॉलम का Distribution चार्ट**", "**2. Distribution Chart for Any Numeric Column**"))
+        if ds_nums:
+            dist_col_sel = st.selectbox(T("Distribution के लिए Numeric कॉलम चुनें:", "Select Numeric Column for Distribution:"), ds_nums, key="ds_dist_col_sel")
+            fig_dist = render_dist_fig(get_1d_series(active_df, dist_col_sel), dist_col_sel)
+            st.pyplot(fig_dist, use_container_width=True)
+            plt.close(fig_dist)
+        else:
+            st.info(T("Distribution चार्ट के लिए Numeric कॉलम नहीं है।", "No numeric column available for distribution chart."))
+
+    vc_row2_l, vc_row2_r = st.columns(2)
+    with vc_row2_l:
+        st.markdown(T("**3. Category / Text कॉलम का वितरण चार्ट**", "**3. Category / Text Column Distribution Chart**"))
+        if ds_cats:
+            cat_col_sel = st.selectbox(T("Category कॉलम चुनें:", "Select Category Column:"), ds_cats, key="ds_cat_col_sel")
+            fig_cat = render_cat_bar_fig(get_1d_series(active_df, cat_col_sel), cat_col_sel)
+            st.pyplot(fig_cat, use_container_width=True)
+            plt.close(fig_cat)
+        else:
+            st.info(T("Category कॉलम नहीं है।", "No category column available."))
+
+    with vc_row2_r:
+        st.markdown(T("**4. दो कॉलम्स का Scatter / Relationship चार्ट**", "**4. Two-Column Scatter / Relationship Chart**"))
+        if len(ds_all) >= 2:
+            sc_x = st.selectbox(T("X-Axis कॉलम:", "X-Axis Column:"), ds_all, index=0, key="ds_sc_x")
+            sc_y_def = 1 if len(ds_nums) == 0 else ds_all.index(ds_nums[0])
+            sc_y = st.selectbox(T("Y-Axis कॉलम:", "Y-Axis Column:"), ds_all, index=sc_y_def, key="ds_sc_y")
+            s_sc_x = get_1d_series(active_df, sc_x)
+            s_sc_y = get_1d_series(active_df, sc_y)
+            sc_pair = pd.DataFrame({
+                "x": s_sc_x.astype(str) if not pd.api.types.is_numeric_dtype(s_sc_x) else pd.to_numeric(s_sc_x, errors="coerce"),
+                "y": pd.to_numeric(s_sc_y, errors="coerce"),
+            }).dropna()
+            if len(sc_pair) > 4000:
+                sc_pair = sc_pair.sample(n=4000, random_state=42)
+            fig_sc, ax_sc = plt.subplots(figsize=(6.2, 4.2), dpi=120)
+            ax_sc.scatter(sc_pair["x"], sc_pair["y"], color="#7C3AED", alpha=0.75, edgecolors="white")
+            ax_sc.set_title(f"{sc_y} vs {sc_x}", fontsize=10.5, fontweight="bold")
+            ax_sc.set_xlabel(str(sc_x))
+            ax_sc.set_ylabel(str(sc_y))
+            plt.xticks(rotation=30, ha="right")
+            ax_sc.grid(True, linestyle="--", alpha=0.3)
+            plt.tight_layout()
+            st.pyplot(fig_sc, use_container_width=True)
+            plt.close(fig_sc)
+
+    st.divider()
+
+    st.subheader(T("🗺️ AI / ML Roadmap Generator (डेटा व लक्ष्य के अनुसार रोडमैप)", "🗺️ AI / ML Roadmap Generator (Tailored to Your Data & Goal)"))
+    with st.expander("🧭 Data-Driven & Career/Project AI/ML Roadmap", expanded=False):
+        rm_c1, rm_c2, rm_c3 = st.columns([1.4, 1.2, 1.0])
+        with rm_c1:
+            rm_goal = st.text_input(
+                T("आपका मुख्य लक्ष्य / प्रोजेक्ट क्या है?", "What is your main goal / project?"),
+                value="End-to-End Predictive Analytics & Business Decision System",
+                key="ds_rm_goal_in",
+            )
+        with rm_c2:
+            rm_level = st.selectbox(
+                T("स्तर (Level) चुनें:", "Select Level:"),
+                ["Beginner to Practical", "Intermediate (Feature Eng + Tuning)", "Production / Interview Ready"],
+                key="ds_rm_level_sel",
+            )
+        with rm_c3:
+            rm_weeks = st.slider(T("समयसीमा (Weeks):", "Timeline (Weeks):"), 2, 24, 6, key="ds_rm_weeks_sl")
+
+        if st.button(T("🗺️ AI / ML Roadmap जनरेट करें", "🗺️ Generate AI / ML Roadmap"), type="primary", key="ds_gen_roadmap_btn"):
+            cols_info = ", ".join([f"{c} ({str(active_df[c].dtype)})" for c in active_df.columns[:25]])
+            trained_note = ""
+            if st.session_state.ds_trained_bundle is not None:
+                b_rm = st.session_state.ds_trained_bundle
+                trained_note = f"\nCurrent Best Trained Model: {b_rm['best_name']} (Task: {b_rm['task']}, Target: {b_rm['target']})"
+
+            if is_en():
+                fallback_roadmap = (
+                    f"### 🗺️ AI / ML Roadmap ({rm_weeks} Weeks — {rm_level})\n"
+                    f"**Goal:** {rm_goal}\n\n"
+                    f"**Dataset Context:** `{active_df.shape[0]}` rows × `{active_df.shape[1]}` columns ({cols_info}){trained_note}\n\n"
+                    "1. **Phase 1 — Data Audit & Cleaning:** Impute missing values, remove duplicate rows, fix data types, and handle outliers.\n"
+                    "2. **Phase 2 — EDA & Feature Engineering:** Inspect correlations & distributions, apply scaling (`StandardScaler`/`RobustScaler`), encoding, and create engineered/PCA features.\n"
+                    "3. **Phase 3 — Baseline & Model Comparison:** Train Regression/Classification/Clustering models and compare metrics (`R2`/`MAE`/`RMSE` or `Accuracy`/`F1`).\n"
+                    "4. **Phase 4 — Validation & Error Analysis:** Run cross-validation, inspect confusion matrix/residuals, and analyze feature importances.\n"
+                    "5. **Phase 5 — Deployment & Reporting:** Test live single-row predictions, export the One-Click AI Report, and present your dashboard."
+                )
+                rm_prompt = (
+                    f"You are I'm AI Buddy — a senior AI/ML Mentor and Data Scientist.\n"
+                    f"Goal: {rm_goal}\nLevel: {rm_level}\nTimeline: {rm_weeks} Weeks\n"
+                    f"Dataset: {active_df.shape[0]} rows × {active_df.shape[1]} columns | Columns: {cols_info}{trained_note}\n\n"
+                    "Create a clear, step-by-step AI/ML Roadmap in English specifying each phase's objective, "
+                    "algorithms/techniques to use, and concrete deliverables."
+                )
+            else:
+                fallback_roadmap = (
+                    f"### 🗺️ AI / ML Roadmap ({rm_weeks} Weeks — {rm_level})\n"
+                    f"**लक्ष्य:** {rm_goal}\n\n"
+                    f"**डेटासेट संदर्भ:** `{active_df.shape[0]}` पंक्तियाँ × `{active_df.shape[1]}` कॉलम ({cols_info}){trained_note}\n\n"
+                    "1. **Phase 1 — Data Audit & Cleaning:** Missing values भरें, duplicate rows हटाएं, data types सही करें, और outliers संभालें।\n"
+                    "2. **Phase 2 — EDA & Feature Engineering:** Correlation, distribution, scaling (`StandardScaler`/`RobustScaler`), encoding और नए features/PCA बनाएं।\n"
+                    "3. **Phase 3 — Baseline & Model Comparison:** Regression/Classification/Clustering मॉडल्स ट्रेन करें और metrics (`R2`/`MAE`/`RMSE` या `Accuracy`/`F1`) की तुलना करें।\n"
+                    "4. **Phase 4 — Validation & Error Analysis:** Cross-validation, confusion matrix/residuals और feature importance जांचें।\n"
+                    "5. **Phase 5 — Deployment & Reporting:** Live prediction जांचें, One-Click AI Report निकालें, और dashboard/app के रूप में प्रस्तुत करें।"
+                )
+                rm_prompt = (
+                    f"तुम I'm AI Buddy — एक सीनियर AI/ML Mentor और Data Scientist हो।\n"
+                    f"लक्ष्य: {rm_goal}\nस्तर: {rm_level}\nसमयसीमा: {rm_weeks} Weeks\n"
+                    f"डेटासेट: {active_df.shape[0]} rows × {active_df.shape[1]} columns | Columns: {cols_info}{trained_note}\n\n"
+                    "सरल हिंदी में एक साफ़, चरणबद्ध (step-by-step) AI/ML Roadmap बनाओ जिसमें हर phase का उद्देश्य, "
+                    "इस्तेमाल होने वाले algorithms/techniques, और deliverables स्पष्ट हों।"
+                )
+
+            with st.spinner(T(f"{selected_provider} से AI/ML Roadmap तैयार हो रहा है...", f"Generating AI/ML Roadmap via {selected_provider}...")):
+                rm_ans, rm_err = call_ai_provider(ai_config, rm_prompt)
+
+            if rm_ans:
+                st.session_state.ds_aiml_roadmap = rm_ans
+            else:
+                st.session_state.ds_aiml_roadmap = f"{fallback_roadmap}\n\n*(AI Note: {rm_err})*"
+            log_ds_action(f"Generated AI/ML Roadmap ({rm_weeks}w, {rm_level})")
+            st.rerun()
+
+        if st.session_state.ds_aiml_roadmap:
+            st.markdown(st.session_state.ds_aiml_roadmap)
+            st.download_button(
+                T("📥 AI / ML Roadmap डाउनलोड करें (.md)", "📥 Download AI / ML Roadmap (.md)"),
+                data=st.session_state.ds_aiml_roadmap.encode("utf-8"),
+                file_name="im_ai_buddy_aiml_roadmap.md",
+                mime="text/markdown",
+                key="ds_dl_roadmap_btn",
+            )
+
+    st.divider()
+
+    ds_left, ds_right = st.columns([1.05, 1.35])
+
+    with ds_left:
+        st.subheader(T("🎯 Outlier जांच (IQR) व SelectKBest Ranking", "🎯 Outlier Check (IQR) & SelectKBest Ranking"))
+        if ds_nums:
+            outlier_rows = []
+            for col in ds_nums:
+                s = pd.to_numeric(get_1d_series(active_df, col), errors="coerce").dropna()
+                if len(s) >= 4:
+                    q1, q3 = s.quantile(0.25), s.quantile(0.75)
+                    iqr = q3 - q1
+                    low, high = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+                    cnt = int(((s < low) | (s > high)).sum())
+                    outlier_rows.append({
+                        "Column": col,
+                        "Outliers Count": cnt,
+                        "Normal Range": f"{low:,.2f} to {high:,.2f}" if is_en() else f"{low:,.2f} से {high:,.2f}",
+                    })
+            if outlier_rows:
+                st.dataframe(pd.DataFrame(outlier_rows), use_container_width=True)
+
+            if HAS_SKLEARN and len(ds_nums) >= 2:
+                skb_tgt = st.selectbox("SelectKBest Target:", ds_nums, key="ds_skb_tgt")
+                skb_feats = [c for c in ds_nums if c != skb_tgt]
+                if skb_feats and st.button(T("📊 Feature Score निकालें", "📊 Compute Feature Scores"), key="ds_skb_btn"):
+                    sub_skb = active_df[skb_feats + [skb_tgt]].apply(pd.to_numeric, errors="coerce").dropna()
+                    if len(sub_skb) >= 10:
+                        sel_k = SelectKBest(score_func=f_regression, k="all").fit(sub_skb[skb_feats], sub_skb[skb_tgt])
+                        st.session_state.ds_feat_rank_df = (
+                            pd.DataFrame({"Feature": skb_feats, "F_Score": np.round(sel_k.scores_, 2), "P_Value": np.round(sel_k.pvalues_, 4)})
+                            .sort_values("F_Score", ascending=False)
+                        )
+                if st.session_state.ds_feat_rank_df is not None:
+                    st.dataframe(st.session_state.ds_feat_rank_df, use_container_width=True)
+        else:
+            st.info(T("Outlier जांच के लिए Numeric कॉलम नहीं है।", "No numeric column available for outlier detection."))
+
+    with ds_right:
+        st.subheader(T("📋 One-Click AI Report (पूरे डेटा का उत्तर)", "📋 One-Click AI Report (Complete Dataset Summary)"))
+        st.caption(
+            T(
+                "एक क्लिक में पूरे डेटासेट की मुख्य बातें, पैटर्न, कॉलम विश्लेषण, और ML निष्कर्ष तैयार करें।",
+                "Generate key dataset insights, patterns, column analysis, and ML takeaways in one click.",
+            )
+        )
+
+        r_btn1, r_btn2 = st.columns([1.6, 1.0])
+        with r_btn1:
+            gen_one_click = st.button(
+                T("⚡ One-Click AI Report जनरेट करें", "⚡ Generate One-Click AI Report"),
+                type="primary",
+                key="ds_one_click_report_btn",
+                use_container_width=True,
+            )
+        with r_btn2:
+            if st.button(T("🗑️ रिपोर्ट साफ़ करें", "🗑️ Clear Report"), key="ds_clear_report_btn", use_container_width=True):
+                st.session_state.ds_full_ai_report = None
+                st.rerun()
+
+        if gen_one_click:
+            local_summary = build_local_stats_summary(active_df)
+            top_cats_lines = []
+            for c in ds_cats[:5]:
+                vc_top = get_1d_series(active_df, c).dropna().astype(str).value_counts().head(3)
+                if not vc_top.empty:
+                    top_cats_lines.append(f"- {c}: " + ", ".join([f"{k} ({v})" for k, v in vc_top.items()]))
+            cats_block = "\n".join(top_cats_lines) if top_cats_lines else T("कोई Category कॉलम नहीं", "No category columns")
+
+            ml_info_line = ""
+            if st.session_state.ds_trained_bundle is not None:
+                b_now = st.session_state.ds_trained_bundle
+                ml_info_line = f"\nTrained Best Model: {b_now['best_name']} (Target: {b_now['target']})"
+
+            cols_brief = ", ".join([f"{c} ({str(active_df[c].dtype)})" for c in active_df.columns[:25]])
+            if len(active_df.columns) > 25:
+                cols_brief += f" ... (+{len(active_df.columns) - 25} more cols)"
+            sample_compact = active_df.iloc[:4, : min(10, len(active_df.columns))].to_string(index=False)
+            if len(sample_compact) > 900:
+                sample_compact = sample_compact[:900] + "..."
+
+            if is_en():
+                one_click_prompt = (
+                    "You are I'm AI Buddy — a senior Data Scientist, Analyst, and Practical Decision Advisor. Based on the dataset summary below, "
+                    "write a clear, well-structured, concise AI Report in English containing these 5 sections:\n"
+                    "1. **Executive Overview**\n"
+                    "2. **Key Numbers & Top Categories**\n"
+                    "3. **Data Quality & Missing/Outlier Notes**\n"
+                    "4. **ML & Analytical Insights**\n"
+                    "5. **What Matters Most for Me & What I Should Do Next (My Action Plan)** — clearly highlight the most important findings for the user's real-world decisions/work, what is most useful in this result, and exact step-by-step actions to take next.\n\n"
+                    f"Columns: {cols_brief}\n"
+                    f"{local_summary[:1800]}\nTop Categories:\n{cats_block[:900]}{ml_info_line}\n"
+                    f"Sample Rows:\n{sample_compact}"
+                )
+            else:
+                one_click_prompt = (
+                    "तुम I'm AI Buddy — एक सीनियर Data Scientist, Analyst और प्रैक्टिकल Decision Advisor हो। नीचे दिए गए "
+                    "डेटासेट की जानकारी के आधार पर स्पष्ट, व्यवस्थित और संक्षिप्त AI Report सरल हिंदी में दो। "
+                    "रिपोर्ट में ये 5 हिस्से शामिल करो:\n"
+                    "1. **Executive Overview (डेटा का सार)**\n"
+                    "2. **Key Numbers & Top Categories (मुख्य आंकड़े)**\n"
+                    "3. **Data Quality & Missing/Outlier Notes (डेटा क्वालिटी व सुधार)**\n"
+                    "4. **ML & Analytical Insights (मॉडल व ट्रेंड निष्कर्ष)**\n"
+                    "5. **इस डेटा से मेरे लिए क्या ज़रूरी है और मुझे आगे क्या करना चाहिए (What Matters Most & Next Steps)** — रिज़ल्ट के बाद साफ-साफ बताओ कि मेरे काम की सबसे ज़रूरी चीज़ क्या है, किस चीज़ पर तुरंत ध्यान देना है, और मेरा अगला कदम (Action Plan) क्या होना चाहिए।\n\n"
+                    f"Columns: {cols_brief}\n"
+                    f"{local_summary[:1800]}\nTop Categories:\n{cats_block[:900]}{ml_info_line}\n"
+                    f"Sample Rows:\n{sample_compact}"
+                )
+
+            with st.spinner(T(f"{selected_provider} से One-Click AI Report बन रही है...", f"Generating One-Click AI Report via {selected_provider}...")):
+                rep_ans, rep_err = call_ai_provider(ai_config, one_click_prompt)
+
+            if rep_ans:
+                st.session_state.ds_full_ai_report = rep_ans
+            else:
+                st.session_state.ds_full_ai_report = (
+                    f"### {T('लोकल डेटा रिपोर्ट', 'Local Data Report')} (AI Unavailable: {rep_err})\n\n"
+                    f"{local_summary}\n\n**Top Categories:**\n{cats_block}"
+                )
             st.rerun()
 
         if st.session_state.ds_full_ai_report:
@@ -1988,49 +2923,615 @@ with tab_ds:
                 key="ds_dl_one_click_btn",
             )
 
+
 # ------------------------------------------------------------------------------
-# TAB 5: DEEP LEARNING LAB (ON-DEMAND)
+# TAB 5: DEEP LEARNING LAB (NEURAL NETWORKS, 1D-CNN/RNN SEQUENCE & AUTOENCODER)
 # ------------------------------------------------------------------------------
 with tab_dl:
-    st.header(T("🧬 Deep Learning Lab", "🧬 Deep Learning Lab"))
-    st.info(
+    st.header(
         T(
-            "तेज़ लोडिंग के लिए Deep Learning टूल्स बटन दबाने पर लोड होते हैं।",
-            "Deep Learning tools load on demand when you click below for fast app startup.",
+            "🧬 Deep Learning Lab (Deep MLP Neural Network, 1D-CNN / Sequence Net & Autoencoder)",
+            "🧬 Deep Learning Lab (Deep MLP Neural Network, 1D-CNN / Sequence Net & Autoencoder)",
         )
     )
-    if st.button(T("⚡ Deep Learning Lab चालू करें", "⚡ Activate Deep Learning Lab"), key="dl_act_btn"):
-        from sklearn.neural_network import MLPRegressor
-        from sklearn.preprocessing import StandardScaler
+    st.caption(
+        T(
+            "यहाँ Deep Learning के सभी मुख्य आर्किटेक्चर (Multi-Layer Neural Network, 1D-CNN/RNN-style Sliding Sequence Neural Net, और Neural Autoencoder Anomaly Detector) दिए गए हैं।",
+            "Includes core Deep Learning architectures: Multi-Layer Neural Network, 1D-CNN/RNN-style Sliding Sequence Neural Net, and Neural Autoencoder Anomaly Detector.",
+        )
+    )
 
-        dl_nums = active_df.select_dtypes(include="number").columns.tolist()
-        if len(dl_nums) >= 1:
-            seq_col = st.selectbox("Numeric Sequence Column:", dl_nums, key="dl_fast_seq_col")
-            s_seq = pd.to_numeric(get_1d_series(active_df, seq_col), errors="coerce").dropna().to_numpy()[:2000]
-            if len(s_seq) > 10:
-                win = 5
-                X_w = np.array([s_seq[i : i + win] for i in range(len(s_seq) - win)])
-                y_w = np.array([s_seq[i + win] for i in range(len(s_seq) - win)])
-                sc = StandardScaler().fit(X_w)
-                net = MLPRegressor(hidden_layer_sizes=(32, 16), max_iter=200, random_state=42).fit(sc.transform(X_w), y_w)
-                nxt = float(net.predict(sc.transform(s_seq[-win:].reshape(1, -1)))[0])
-                st.metric(f"Next Step Forecast ({seq_col})", f"{nxt:,.2f}")
+    dl_nums = active_df.select_dtypes(include="number").columns.tolist()
+    dl_all = active_df.columns.tolist()
+
+    st.subheader(T("1. 🧠 Custom Deep Neural Network Builder (Multi-Layer Perceptron)", "1. 🧠 Custom Deep Neural Network Builder (Multi-Layer Perceptron)"))
+    if not HAS_SKLEARN:
+        st.warning(T("Deep Learning Lab के लिए `scikit-learn` आवश्यक है।", "`scikit-learn` is required for Deep Learning Lab."))
+    else:
+        with st.expander(T("⚙️ Neural Network Architecture & Hyperparameters कॉन्फ़िगर करें", "⚙️ Configure Neural Network Architecture & Hyperparameters"), expanded=True):
+            dn1, dn2, dn3, dn4 = st.columns([1.2, 1.2, 1.5, 1.1])
+            with dn1:
+                dl_task = st.selectbox(T("Task चुनें:", "Select Task:"), ["Regression (Numeric)", "Classification (Category)"], key="dl_nn_task")
+            with dn2:
+                if dl_task.startswith("Regression"):
+                    dl_tgt_opts = dl_nums if dl_nums else dl_all
+                else:
+                    dl_tgt_opts = [c for c in dl_all if 1 < active_df[c].nunique(dropna=True) <= 25] or dl_all
+                dl_target = st.selectbox(T("Target कॉलम:", "Target Column:"), dl_tgt_opts, key="dl_nn_target")
+            with dn3:
+                dl_safe_feats = [
+                    c for c in dl_all
+                    if c != dl_target and not (not pd.api.types.is_numeric_dtype(active_df[c]) and active_df[c].nunique(dropna=True) > 200)
+                ]
+                dl_feat_cands = dl_safe_feats if dl_safe_feats else [c for c in dl_all if c != dl_target]
+                dl_features = st.multiselect(
+                    T("Input Features (X):", "Input Features (X):"),
+                    dl_feat_cands,
+                    default=dl_feat_cands[: min(6, len(dl_feat_cands))],
+                    key="dl_nn_feats",
+                )
+            with dn4:
+                dl_arch = st.selectbox(
+                    T("Hidden Layers आर्किटेक्चर:", "Hidden Layers Architecture:"),
+                    ["(64, 32)", "(128, 64)", "(128, 64, 32)", "(256, 128, 64)", "(64, 64, 32, 16)"],
+                    index=2,
+                    key="dl_nn_arch",
+                )
+
+            hp1, hp2, hp3, hp4 = st.columns(4)
+            dl_act = hp1.selectbox("Activation Function:", ["relu", "tanh", "logistic"], index=0, key="dl_nn_act")
+            dl_solver = hp2.selectbox("Optimizer:", ["adam", "sgd", "lbfgs"], index=0, key="dl_nn_opt")
+            dl_lr = hp3.select_slider("Learning Rate:", options=[0.0005, 0.001, 0.005, 0.01, 0.05], value=0.001, key="dl_nn_lr")
+            dl_epochs = hp4.slider("Max Epochs (Iterations):", 100, 1000, 350, 50, key="dl_nn_epochs")
+
+            if st.button(T("🚀 Deep Neural Network ट्रेन करें", "🚀 Train Deep Neural Network"), type="primary", key="dl_train_nn_btn"):
+                if not dl_features:
+                    st.error(T("कम से कम 1 Feature चुनें।", "Please select at least 1 feature."))
+                else:
+                    layers_tuple = tuple(int(x.strip()) for x in dl_arch.strip("()").split(",") if x.strip())
+                    work_dl = prepare_ml_subset(active_df, dl_features + [dl_target], max_rows=30000)
+                    with st.spinner(T("Deep Neural Network ट्रेन हो रहा है...", "Training Deep Neural Network...")):
+                        if dl_task.startswith("Regression"):
+                            work_dl[dl_target] = pd.to_numeric(work_dl[dl_target], errors="coerce")
+                            work_dl = work_dl.dropna(subset=[dl_target])
+                            if len(work_dl) < 8:
+                                st.error(T("कम से कम 8 वैध पंक्तियाँ चाहिए।", "At least 8 valid rows are required."))
+                            else:
+                                X_d = work_dl[dl_features]
+                                y_d = work_dl[dl_target].astype(np.float32)
+                                X_tr, X_te, y_tr, y_te = train_test_split(X_d, y_d, test_size=0.25, random_state=42)
+                                mlp_m = MLPRegressor(
+                                    hidden_layer_sizes=layers_tuple,
+                                    activation=dl_act,
+                                    solver=dl_solver,
+                                    learning_rate_init=dl_lr,
+                                    max_iter=dl_epochs,
+                                    random_state=42,
+                                )
+                                pipe_dl = Pipeline([("prep", build_preprocessor(X_d)), ("model", mlp_m)])
+                                pipe_dl.fit(X_tr, y_tr)
+                                preds_d = pipe_dl.predict(X_te)
+                                st.session_state.dl_mlp_bundle = {
+                                    "task": "regression",
+                                    "arch": dl_arch,
+                                    "act": dl_act,
+                                    "opt": dl_solver,
+                                    "target": dl_target,
+                                    "features": dl_features,
+                                    "pipe": pipe_dl,
+                                    "loss_curve": getattr(pipe_dl.named_steps["model"], "loss_curve_", []),
+                                    "metrics": {
+                                        "R2 Score": round(float(r2_score(y_te, preds_d)), 4),
+                                        "MAE": round(float(mean_absolute_error(y_te, preds_d)), 2),
+                                        "RMSE": round(float(np.sqrt(mean_squared_error(y_te, preds_d))), 2),
+                                    },
+                                    "y_test": y_te.reset_index(drop=True),
+                                    "y_pred": pd.Series(preds_d),
+                                    "X_ref": X_d,
+                                }
+                                log_ds_action(f"Deep Learning MLP {dl_arch} trained on '{dl_target}'")
+                        else:
+                            work_dl[dl_target] = work_dl[dl_target].astype(str).str.strip()
+                            work_dl = work_dl[work_dl[dl_target] != ""]
+                            vc_d = work_dl[dl_target].value_counts()
+                            work_dl = work_dl[work_dl[dl_target].isin(vc_d[vc_d >= 2].index)]
+                            if len(work_dl) < 8 or work_dl[dl_target].nunique() < 2:
+                                st.error(T("कम से कम 2 Classes और 8 पंक्तियाँ चाहिए।", "At least 2 classes and 8 rows are required."))
+                            else:
+                                X_d = work_dl[dl_features]
+                                y_d = work_dl[dl_target]
+                                strat_d = y_d if y_d.value_counts().min() >= 2 else None
+                                X_tr, X_te, y_tr, y_te = train_test_split(X_d, y_d, test_size=0.25, random_state=42, stratify=strat_d)
+                                mlp_c = MLPClassifier(
+                                    hidden_layer_sizes=layers_tuple,
+                                    activation=dl_act,
+                                    solver=dl_solver,
+                                    learning_rate_init=dl_lr,
+                                    max_iter=dl_epochs,
+                                    random_state=42,
+                                )
+                                pipe_dl = Pipeline([("prep", build_preprocessor(X_d)), ("model", mlp_c)])
+                                pipe_dl.fit(X_tr, y_tr)
+                                preds_d = pipe_dl.predict(X_te)
+                                st.session_state.dl_mlp_bundle = {
+                                    "task": "classification",
+                                    "arch": dl_arch,
+                                    "act": dl_act,
+                                    "opt": dl_solver,
+                                    "target": dl_target,
+                                    "features": dl_features,
+                                    "pipe": pipe_dl,
+                                    "loss_curve": getattr(pipe_dl.named_steps["model"], "loss_curve_", []),
+                                    "metrics": {
+                                        "Accuracy %": f"{accuracy_score(y_te, preds_d) * 100:.2f}%",
+                                        "Precision": round(float(precision_score(y_te, preds_d, average="weighted", zero_division=0)), 4),
+                                        "Recall": round(float(recall_score(y_te, preds_d, average="weighted", zero_division=0)), 4),
+                                        "F1 Score": round(float(f1_score(y_te, preds_d, average="weighted", zero_division=0)), 4),
+                                    },
+                                    "X_ref": X_d,
+                                }
+                                log_ds_action(f"Deep Learning MLP {dl_arch} Classifier trained on '{dl_target}'")
+
+            dl_b = st.session_state.dl_mlp_bundle
+            if dl_b is not None:
+                st.success(f"Neural Network `{dl_b['arch']}` ({dl_b['act']}, {dl_b['opt']}) — Target: `{dl_b['target']}`")
+                m_cols_dl = st.columns(len(dl_b["metrics"]))
+                for idx_m, (mk, mv) in enumerate(dl_b["metrics"].items()):
+                    m_cols_dl[idx_m].metric(mk, str(mv))
+
+                lc_col, pred_col_dl = st.columns([1.15, 1.25])
+                with lc_col:
+                    loss_vals = dl_b.get("loss_curve") or []
+                    if len(loss_vals) > 1:
+                        fig_lc, ax_lc = plt.subplots(figsize=(5.8, 3.4), dpi=120)
+                        ax_lc.plot(range(1, len(loss_vals) + 1), loss_vals, color="#7C3AED", linewidth=2.0)
+                        ax_lc.set_title("Neural Network Training Loss Curve", fontsize=10.5, fontweight="bold")
+                        ax_lc.set_xlabel("Epoch / Iteration")
+                        ax_lc.set_ylabel("Training Loss")
+                        ax_lc.grid(True, linestyle="--", alpha=0.3)
+                        plt.tight_layout()
+                        st.pyplot(fig_lc, use_container_width=True)
+                        plt.close(fig_lc)
+                    else:
+                        st.info(T("Loss curve केवल iterative solvers (adam/sgd) पर उपलब्ध है।", "Loss curve is available for iterative solvers (adam/sgd)."))
+
+                with pred_col_dl:
+                    st.markdown(T("**🎯 Neural Network Live Prediction**", "**🎯 Neural Network Live Prediction**"))
+                    X_dl_ref = dl_b["X_ref"]
+                    dl_inp = {}
+                    sub_ui_dl = st.columns(2)
+                    for idx_f, fc_n in enumerate(dl_b["features"]):
+                        box_u = sub_ui_dl[idx_f % 2]
+                        s_r = X_dl_ref[fc_n]
+                        if pd.api.types.is_numeric_dtype(s_r):
+                            mv_def = float(pd.to_numeric(s_r, errors="coerce").median())
+                            dl_inp[fc_n] = box_u.number_input(f"{fc_n}:", value=0.0 if np.isnan(mv_def) else mv_def, key=f"dl_p_{fc_n}")
+                        else:
+                            opts_dl = sorted(s_r.dropna().astype(str).unique().tolist()) or ["Unknown"]
+                            dl_inp[fc_n] = box_u.selectbox(f"{fc_n}:", opts_dl, key=f"dl_s_{fc_n}")
+
+                    if st.button(T("⚡ Neural Predict करें", "⚡ Run Neural Prediction"), key="dl_live_pred_btn"):
+                        out_dl = dl_b["pipe"].predict(pd.DataFrame([dl_inp]))[0]
+                        st.metric(f"Neural Prediction ({dl_b['target']})", f"{float(out_dl):,.2f}" if dl_b["task"] == "regression" else str(out_dl))
+
+    st.divider()
+
+    st.subheader(T("2. 🌊 1D-CNN / Sequence Sliding-Window Neural Network (Sequential Pattern Prediction)", "2. 🌊 1D-CNN / Sequence Sliding-Window Neural Network (Sequential Pattern Prediction)"))
+    if HAS_SKLEARN and dl_nums:
+        with st.expander(T("📈 Sequential / Lag-Window Neural Network चलाएं", "📈 Run Sequential / Lag-Window Neural Network"), expanded=False):
+            sq1, sq2, sq3 = st.columns([1.4, 1.0, 1.0])
+            seq_col = sq1.selectbox(T("Numeric Sequence कॉलम:", "Numeric Sequence Column:"), dl_nums, key="dl_seq_col")
+            win_sz = sq2.slider(T("Window / Kernel Size (पिछले Steps):", "Window / Kernel Size (Past Steps):"), 2, 15, 5, key="dl_seq_win")
+            fut_steps = sq3.slider(T("अगले कितने Steps Predict करें:", "Future Steps to Predict:"), 3, 30, 10, key="dl_seq_fut")
+
+            if st.button(T("🌊 Sequence Neural Net चलाएं", "🌊 Run Sequence Neural Net"), key="dl_seq_btn"):
+                s_seq = pd.to_numeric(get_1d_series(active_df, seq_col), errors="coerce").dropna().to_numpy()
+                if len(s_seq) <= win_sz + 5:
+                    st.error(T("Sequence बहुत छोटी है; Window Size कम करें या बड़ा डेटा दें।", "Sequence is too short; reduce Window Size or provide more rows."))
+                else:
+                    X_w, y_w = [], []
+                    for i in range(len(s_seq) - win_sz):
+                        X_w.append(s_seq[i : i + win_sz])
+                        y_w.append(s_seq[i + win_sz])
+                    X_w = np.array(X_w, dtype=np.float32)
+                    y_w = np.array(y_w, dtype=np.float32)
+
+                    sc_seq = StandardScaler()
+                    X_w_sc = sc_seq.fit_transform(X_w)
+                    seq_nn = MLPRegressor(hidden_layer_sizes=(64, 32), activation="relu", max_iter=400, random_state=42)
+                    seq_nn.fit(X_w_sc, y_w)
+                    in_sample_pred = seq_nn.predict(X_w_sc)
+                    seq_r2 = float(r2_score(y_w, in_sample_pred))
+
+                    curr_win = s_seq[-win_sz:].copy().astype(np.float32)
+                    future_preds = []
+                    for _ in range(fut_steps):
+                        nxt_v = float(seq_nn.predict(sc_seq.transform(curr_win.reshape(1, -1)))[0])
+                        future_preds.append(nxt_v)
+                        curr_win = np.append(curr_win[1:], nxt_v)
+
+                    st.session_state.dl_seq_res = {
+                        "col": seq_col,
+                        "win": win_sz,
+                        "r2": round(seq_r2, 4),
+                        "history": s_seq[-min(60, len(s_seq)) :],
+                        "future": future_preds,
+                    }
+                    log_ds_action(f"Sequence Neural Net trained on '{seq_col}' (window={win_sz}, steps={fut_steps})")
+
+            if st.session_state.dl_seq_res is not None:
+                sr = st.session_state.dl_seq_res
+                st.metric(f"Sequence Neural Fit (R2) — {sr['col']}", f"{sr['r2']:.4f}")
+                fig_sq, ax_sq = plt.subplots(figsize=(7.0, 3.6), dpi=120)
+                hist_y = sr["history"]
+                fut_y = sr["future"]
+                ax_sq.plot(range(len(hist_y)), hist_y, label="Historical Sequence", color="#2563EB", linewidth=2)
+                ax_sq.plot(range(len(hist_y), len(hist_y) + len(fut_y)), fut_y, label="Neural Forecast", color="#DC2626", marker="o", linestyle="--", linewidth=2)
+                ax_sq.set_title(f"1D-Sliding Window Neural Forecast — {sr['col']}", fontsize=10.5, fontweight="bold")
+                ax_sq.legend()
+                ax_sq.grid(True, linestyle="--", alpha=0.3)
+                plt.tight_layout()
+                st.pyplot(fig_sq, use_container_width=True)
+                plt.close(fig_sq)
+                fc_tbl_dl = pd.DataFrame({"Future_Step": range(1, len(fut_y) + 1), f"Predicted_{sr['col']}": np.round(fut_y, 2)})
+                st.dataframe(fc_tbl_dl, use_container_width=True)
+    else:
+        st.info(T("Sequence Neural Net के लिए Numeric कॉलम आवश्यक है।", "At least 1 numeric column is required for Sequence Neural Net."))
+
+    st.divider()
+
+    st.subheader(T("3. 🛡️ Neural Autoencoder Anomaly Detector (Reconstruction Error)", "3. 🛡️ Neural Autoencoder Anomaly Detector (Reconstruction Error)"))
+    if HAS_SKLEARN and len(dl_nums) >= 2:
+        with st.expander(T("🔍 Autoencoder Bottleneck से Unusual / Fraud Rows खोजें", "🔍 Detect Unusual / Fraud Rows via Autoencoder Bottleneck"), expanded=False):
+            ae_c1, ae_c2, ae_c3 = st.columns([2, 1, 1])
+            ae_cols = ae_c1.multiselect(T("Numeric Features चुनें:", "Select Numeric Features:"), dl_nums, default=dl_nums[: min(5, len(dl_nums))], key="dl_ae_cols")
+            ae_latent = ae_c2.slider(T("Bottleneck Neurons:", "Bottleneck Neurons:"), 1, max(1, len(ae_cols) - 1 if len(ae_cols) > 1 else 1), 1, key="dl_ae_lat")
+            ae_top_k = ae_c3.slider(T("Top Anomalies दिखाएं:", "Top Anomalies to Show:"), 5, 30, 10, key="dl_ae_topk")
+
+            if st.button(T("🛡️ Neural Autoencoder चलाएं", "🛡️ Run Neural Autoencoder"), key="dl_ae_btn") and len(ae_cols) >= 2:
+                ae_sub = active_df[ae_cols].apply(pd.to_numeric, errors="coerce")
+                valid_ae = ae_sub.dropna()
+                if len(valid_ae) > 20000:
+                    valid_ae = valid_ae.sample(n=20000, random_state=42)
+                if len(valid_ae) >= 10:
+                    sc_ae = StandardScaler()
+                    X_ae_sc = sc_ae.fit_transform(valid_ae)
+                    mid_dim = max(2, len(ae_cols) * 2)
+                    ae_net = MLPRegressor(
+                        hidden_layer_sizes=(mid_dim, ae_latent, mid_dim),
+                        activation="tanh",
+                        max_iter=400,
+                        random_state=42,
+                    )
+                    ae_net.fit(X_ae_sc, X_ae_sc)
+                    recon = ae_net.predict(X_ae_sc)
+                    mse_err = np.mean((X_ae_sc - recon) ** 2, axis=1)
+                    out_ae = active_df.loc[valid_ae.index].copy()
+                    out_ae["Autoencoder_Anomaly_Score"] = np.round(mse_err, 4)
+                    st.session_state.dl_ae_res = out_ae.sort_values("Autoencoder_Anomaly_Score", ascending=False).head(ae_top_k)
+                    log_ds_action(f"Neural Autoencoder detected top {ae_top_k} anomalies on {ae_cols}")
+
+            if st.session_state.dl_ae_res is not None:
+                st.dataframe(st.session_state.dl_ae_res, use_container_width=True)
+    else:
+        st.info(T("Neural Autoencoder के लिए कम से कम 2 Numeric कॉलम चाहिए।", "At least 2 numeric columns are required for Neural Autoencoder."))
+
+    st.divider()
+    if st.button(T("🤖 Deep Learning AI Report जनरेट करें", "🤖 Generate Deep Learning AI Report"), key="dl_ai_rep_btn"):
+        dl_ctx_lines = [f"Dataset: {active_df.shape[0]} rows × {active_df.shape[1]} columns"]
+        if st.session_state.dl_mlp_bundle:
+            b_dl = st.session_state.dl_mlp_bundle
+            dl_ctx_lines.append(f"Trained Neural Network: {b_dl['arch']} ({b_dl['act']}, {b_dl['opt']}) on target '{b_dl['target']}' -> Metrics: {b_dl['metrics']}")
+        if st.session_state.dl_seq_res:
+            s_dl = st.session_state.dl_seq_res
+            dl_ctx_lines.append(f"Sequence Neural Net on '{s_dl['col']}' (window={s_dl['win']}, R2={s_dl['r2']}) -> Next forecast values: {np.round(s_dl['future'][:5], 2).tolist()}")
+        if st.session_state.dl_ae_res is not None:
+            dl_ctx_lines.append(f"Autoencoder Top Anomaly Score: {st.session_state.dl_ae_res['Autoencoder_Anomaly_Score'].iloc[0]}")
+
+        dl_summary_txt = "\n".join(dl_ctx_lines)
+        if is_en():
+            p_dl = (
+                "You are I'm AI Buddy — a senior Deep Learning Engineer & Practical Advisor. Based on these Deep Learning results, "
+                "write a clear summary in English with:\n"
+                "1. **Neural Model & Architecture Insights**\n"
+                "2. **What Matters Most for Me & What I Should Do Next (Practical Action Plan)** — clearly tell the user what is most useful here and what action to take next.\n\n"
+                + dl_summary_txt
+            )
+        else:
+            p_dl = (
+                "तुम I'm AI Buddy — एक सीनियर Deep Learning Engineer और प्रैक्टिकल एडवाइज़र हो। नीचे दिए गए Deep Learning रिज़ल्ट के आधार पर सरल हिंदी में रिपोर्ट लिखो:\n"
+                "1. **Neural Model व आर्किटेक्चर के मुख्य निष्कर्ष**\n"
+                "2. **इस रिज़ल्ट से मेरे लिए क्या ज़रूरी है और मुझे आगे क्या करना चाहिए (Next Steps & Useful Takeaways)** — साफ-साफ बताओ कि मेरे काम की सबसे ज़रूरी बात क्या है और अगला कदम क्या होना चाहिए।\n\n"
+                + dl_summary_txt
+            )
+        with st.spinner(T(f"{selected_provider} से Deep Learning रिपोर्ट बन रही है...", f"Generating Deep Learning report via {selected_provider}...")):
+            dl_ans, dl_err = call_ai_provider(ai_config, p_dl)
+        st.session_state.dl_ai_report = dl_ans if dl_ans else f"### Deep Learning Summary\n{dl_summary_txt}\n\n*(AI Note: {dl_err})*"
+
+    if st.session_state.dl_ai_report:
+        st.markdown(st.session_state.dl_ai_report)
+        st.download_button(
+            T("📥 Deep Learning AI Report डाउनलोड करें (.md)", "📥 Download Deep Learning AI Report (.md)"),
+            data=st.session_state.dl_ai_report.encode("utf-8"),
+            file_name="im_ai_buddy_deep_learning_report.md",
+            mime="text/markdown",
+            key="dl_dl_report_btn",
+        )
+
 
 # ------------------------------------------------------------------------------
-# TAB 6: NLP & TIME-SERIES FORECASTING
+# TAB 6: NLP & TIME-SERIES FORECASTING (NON-DEEP-LEARNING / CLASSICAL & TEXT)
 # ------------------------------------------------------------------------------
 with tab_nlp:
-    st.header(T("💬 NLP Studio & Time-Series Forecasting", "💬 NLP Studio & Time-Series Forecasting"))
+    st.header(
+        T(
+            "💬 NLP Studio & Time-Series Forecasting (Text Analytics, Sentiment & Trend Models)",
+            "💬 NLP Studio & Time-Series Forecasting (Text Analytics, Sentiment & Trend Models)",
+        )
+    )
+    st.caption(
+        T(
+            "यहाँ Deep Learning से अलग वाले मॉडल्स और टूल्स हैं: Text/Reviews पर NLP (Sentiment Analysis, TF-IDF Keywords, Text Classification) और Date/Numeric डेटा पर Time-Series Forecasting।",
+            "Contains non-deep-learning text & forecasting tools: NLP on Text/Reviews (Sentiment Analysis, TF-IDF Keywords, Text Classification) and Time-Series Forecasting.",
+        )
+    )
+
+    nlp_cats = active_df.select_dtypes(exclude="number").columns.tolist()
     nlp_nums = active_df.select_dtypes(include="number").columns.tolist()
-    if nlp_nums:
-        ts_val_col = st.selectbox(T("Forecast Numeric कॉलम:", "Forecast Numeric Column:"), nlp_nums, key="ts_fast_col")
-        ts_horizon = st.slider(T("Future Steps:", "Future Steps:"), 3, 20, 7, key="ts_fast_hor")
-        if st.button(T("📊 Trend Forecast चलाएं", "📊 Run Trend Forecast"), key="ts_fast_btn"):
-            vals = pd.to_numeric(get_1d_series(active_df, ts_val_col), errors="coerce").dropna().to_numpy()
-            if len(vals) >= 4:
-                slope, intercept = np.polyfit(np.arange(len(vals)), vals, 1)
-                fut_x = np.arange(len(vals), len(vals) + ts_horizon)
-                fut_y = np.round(intercept + slope * fut_x, 2)
-                st.dataframe(pd.DataFrame({"Step": range(1, ts_horizon + 1), "Forecast": fut_y}), use_container_width=True)
+    nlp_all = active_df.columns.tolist()
+
+    st.subheader(T("1. 📝 NLP Text Analyzer (Sentiment Analysis & TF-IDF Top Keywords)", "1. 📝 NLP Text Analyzer (Sentiment Analysis & TF-IDF Top Keywords)"))
+    if nlp_cats:
+        n_c1, n_c2, n_c3 = st.columns([1.5, 1.0, 1.0])
+        txt_col_sel = n_c1.selectbox(T("Text / Review कॉलम चुनें:", "Select Text / Review Column:"), nlp_cats, key="nlp_txt_col")
+        top_kw_n = n_c2.slider(T("Top Keywords संख्या:", "Top Keywords Count:"), 5, 25, 12, key="nlp_kw_n")
+        ngram_opt = n_c3.selectbox("N-Gram Range:", ["Unigrams (1 word)", "Unigrams + Bigrams (1-2 words)"], key="nlp_ngram_sel")
+
+        if st.button(T("🔍 NLP Analysis चलाएं (Sentiment + Keywords)", "🔍 Run NLP Analysis (Sentiment + Keywords)"), type="primary", key="nlp_run_btn"):
+            s_txt = get_1d_series(active_df, txt_col_sel).fillna("").astype(str)
+            pos_words = {
+                "good", "great", "excellent", "amazing", "awesome", "love", "best", "happy", "fast",
+                "nice", "perfect", "helpful", "super", "fantastic", "clean", "worth", "profit", "high", "success",
+            }
+            neg_words = {
+                "bad", "poor", "worst", "terrible", "slow", "hate", "issue", "problem", "broken",
+                "late", "waste", "disappointed", "wrong", "fail", "error", "loss", "low", "refund", "cancel",
+            }
+
+            sent_labels = []
+            sent_scores = []
+            for line_t in s_txt:
+                tokens = re.findall(r"[a-zA-Z]{2,}", line_t.lower())
+                p_cnt = sum(1 for w in tokens if w in pos_words)
+                n_cnt = sum(1 for w in tokens if w in neg_words)
+                sc_val = p_cnt - n_cnt
+                sent_scores.append(sc_val)
+                if sc_val > 0:
+                    sent_labels.append("Positive")
+                elif sc_val < 0:
+                    sent_labels.append("Negative")
+                else:
+                    sent_labels.append("Neutral")
+
+            res_sent = pd.DataFrame({
+                txt_col_sel: s_txt,
+                "Sentiment": sent_labels,
+                "Score": sent_scores,
+                "Word_Count": s_txt.apply(lambda x: len(x.split())),
+            })
+            st.session_state.nlp_sent_df = res_sent
+
+            if HAS_SKLEARN:
+                from sklearn.feature_extraction.text import TfidfVectorizer
+                non_empty_docs = [t for t in s_txt.tolist() if len(t.strip()) > 1]
+                if len(non_empty_docs) >= 2:
+                    ng_r = (1, 2) if ngram_opt.startswith("Unigrams +") else (1, 1)
+                    vec = TfidfVectorizer(stop_words="english", max_features=300, ngram_range=ng_r)
+                    try:
+                        mat_tf = vec.fit_transform(non_empty_docs)
+                        scores_tf = np.asarray(mat_tf.mean(axis=0)).ravel()
+                        terms_tf = vec.get_feature_names_out()
+                        kw_df = (
+                            pd.DataFrame({"Keyword / Phrase": terms_tf, "TFIDF_Score": np.round(scores_tf, 4)})
+                            .sort_values("TFIDF_Score", ascending=False)
+                            .head(top_kw_n)
+                        )
+                        st.session_state.nlp_kw_df = kw_df
+                    except ValueError:
+                        st.session_state.nlp_kw_df = None
+            log_ds_action(f"NLP Sentiment & TF-IDF analyzed on '{txt_col_sel}'")
+
+        if st.session_state.nlp_sent_df is not None:
+            sdf = st.session_state.nlp_sent_df
+            sc_vc = sdf["Sentiment"].value_counts()
+            sm1, sm2, sm3, sm4 = st.columns(4)
+            sm1.metric("Positive", int(sc_vc.get("Positive", 0)))
+            sm2.metric("Neutral", int(sc_vc.get("Neutral", 0)))
+            sm3.metric("Negative", int(sc_vc.get("Negative", 0)))
+            sm4.metric("Avg Word Count", f"{sdf['Word_Count'].mean():.1f}")
+
+            nl_l, nl_r = st.columns([1.2, 1.0])
+            with nl_l:
+                st.dataframe(sdf.head(50), use_container_width=True)
+            with nl_r:
+                if st.session_state.nlp_kw_df is not None and not st.session_state.nlp_kw_df.empty:
+                    st.markdown("**Top TF-IDF Keywords**")
+                    st.dataframe(st.session_state.nlp_kw_df, use_container_width=True)
     else:
-        st.info(T("Forecasting के लिए Numeric कॉलम आवश्यक है।", "At least 1 numeric column is required for forecasting."))
+        st.info(T("NLP के लिए डेटासेट में कम से कम 1 Text/Category कॉलम होना चाहिए।", "At least 1 text/category column is required for NLP."))
+
+    st.divider()
+
+    st.subheader(T("2. 🏷️ Text Classification Model (TF-IDF + Logistic / Naive Bayes / Linear SVM)", "2. 🏷️ Text Classification Model (TF-IDF + Logistic / Naive Bayes / Linear SVM)"))
+    if HAS_SKLEARN and len(nlp_cats) >= 2:
+        with st.expander(T("📚 Text से Category Predict करने का मॉडल ट्रेन करें", "📚 Train a Model to Predict Category from Text"), expanded=False):
+            from sklearn.feature_extraction.text import TfidfVectorizer
+
+            tc1, tc2, tc3 = st.columns(3)
+            tc_text_col = tc1.selectbox(T("Input Text कॉलम:", "Input Text Column:"), nlp_cats, index=0, key="nlp_tc_x")
+            tc_tgt_opts = [c for c in nlp_cats if c != tc_text_col]
+            tc_target_col = tc2.selectbox(T("Target Category कॉलम:", "Target Category Column:"), tc_tgt_opts, key="nlp_tc_y")
+            tc_model_name = tc3.selectbox("NLP Classifier:", ["Logistic Regression", "Multinomial Naive Bayes"], key="nlp_tc_mdl")
+
+            if st.button(T("🚀 Text Classifier ट्रेन करें", "🚀 Train Text Classifier"), key="nlp_tc_train_btn"):
+                sub_tc = pd.DataFrame({
+                    "txt": get_1d_series(active_df, tc_text_col).fillna("").astype(str).str.strip(),
+                    "lbl": get_1d_series(active_df, tc_target_col).fillna("").astype(str).str.strip(),
+                })
+                sub_tc = sub_tc[(sub_tc["txt"] != "") & (sub_tc["lbl"] != "")]
+                vc_tc = sub_tc["lbl"].value_counts()
+                sub_tc = sub_tc[sub_tc["lbl"].isin(vc_tc[vc_tc >= 2].index)]
+                if len(sub_tc) < 8 or sub_tc["lbl"].nunique() < 2:
+                    st.error(T("कम से कम 2 Categories (प्रत्येक में ≥2 पंक्तियाँ) चाहिए।", "At least 2 categories (≥2 rows each) are required."))
+                else:
+                    X_tr_t, X_te_t, y_tr_t, y_te_t = train_test_split(sub_tc["txt"], sub_tc["lbl"], test_size=0.25, random_state=42)
+                    clf_obj = LogisticRegression(max_iter=500) if tc_model_name == "Logistic Regression" else MultinomialNB()
+                    txt_pipe = Pipeline([
+                        ("tfidf", TfidfVectorizer(stop_words="english", max_features=1500, ngram_range=(1, 2))),
+                        ("clf", clf_obj),
+                    ])
+                    txt_pipe.fit(X_tr_t, y_tr_t)
+                    acc_tc = accuracy_score(y_te_t, txt_pipe.predict(X_te_t))
+                    st.session_state.nlp_clf_bundle = {
+                        "pipe": txt_pipe,
+                        "acc": round(float(acc_tc) * 100, 2),
+                        "x_col": tc_text_col,
+                        "y_col": tc_target_col,
+                        "mdl": tc_model_name,
+                    }
+                    log_ds_action(f"NLP Text Classifier ({tc_model_name}) trained -> Acc: {acc_tc*100:.1f}%")
+
+            if st.session_state.nlp_clf_bundle is not None:
+                tb = st.session_state.nlp_clf_bundle
+                st.success(f"{tb['mdl']} — Validation Accuracy: **{tb['acc']}%** (`{tb['x_col']}` → `{tb['y_col']}`)")
+                sample_sentence = st.text_input(T("नया वाक्य लिखकर टेस्ट करें:", "Enter a new sentence to classify:"), key="nlp_live_txt_in")
+                if st.button(T("🔮 Text Classify करें", "🔮 Classify Text"), key="nlp_live_txt_btn") and sample_sentence.strip():
+                    pred_lbl = tb["pipe"].predict([sample_sentence.strip()])[0]
+                    st.metric(f"Predicted {tb['y_col']}", str(pred_lbl))
+
+    st.divider()
+
+    st.subheader(T("3. 📅 Time-Series & Moving-Average Trend Forecasting", "3. 📅 Time-Series & Moving-Average Trend Forecasting"))
+    if nlp_nums:
+        with st.expander(T("📈 Date / Index के आधार पर Future Trend Forecast निकालें", "📈 Generate Future Trend Forecast by Date / Index"), expanded=True):
+            ts1, ts2, ts3, ts4 = st.columns([1.2, 1.2, 1.0, 1.0])
+            ts_date_col = ts1.selectbox(T("Date / Order कॉलम (Optional):", "Date / Order Column (Optional):"), ["Row Order (Index)"] + nlp_all, key="ts_date_col")
+            ts_val_col = ts2.selectbox(T("Forecast Numeric कॉलम:", "Forecast Numeric Column:"), nlp_nums, key="ts_val_col")
+            ts_ma_win = ts3.slider(T("Moving Average Window:", "Moving Average Window:"), 2, 20, 4, key="ts_ma_win")
+            ts_horizon = ts4.slider(T("Future Steps:", "Future Steps:"), 3, 30, 8, key="ts_horizon")
+
+            if st.button(T("📊 Trend Forecast चलाएं", "📊 Run Trend Forecast"), key="ts_run_btn"):
+                y_series = pd.to_numeric(get_1d_series(active_df, ts_val_col), errors="coerce")
+                work_ts = pd.DataFrame({"val": y_series})
+                if ts_date_col != "Row Order (Index)":
+                    work_ts["dt"] = pd.to_datetime(get_1d_series(active_df, ts_date_col), errors="coerce")
+                    if work_ts["dt"].notna().sum() >= 5:
+                        work_ts = work_ts.dropna(subset=["dt", "val"]).groupby("dt", as_index=False)["val"].sum().sort_values("dt")
+                    else:
+                        work_ts = work_ts.dropna(subset=["val"]).reset_index(drop=True)
+                else:
+                    work_ts = work_ts.dropna(subset=["val"]).reset_index(drop=True)
+
+                if len(work_ts) < 5:
+                    st.error(T("Forecasting के लिए कम से कम 5 वैध मान चाहिए।", "At least 5 valid values are required for forecasting."))
+                else:
+                    vals = work_ts["val"].to_numpy(dtype=float)
+                    ma_vals = pd.Series(vals).rolling(window=min(ts_ma_win, len(vals)), min_periods=1).mean().to_numpy()
+                    x_idx = np.arange(len(vals), dtype=float)
+                    slope, intercept = np.polyfit(x_idx, vals, 1)
+                    fut_x = np.arange(len(vals), len(vals) + ts_horizon, dtype=float)
+                    fut_trend = intercept + slope * fut_x
+                    st.session_state.ts_fc_df = {
+                        "col": ts_val_col,
+                        "vals": vals[-min(80, len(vals)) :],
+                        "ma": ma_vals[-min(80, len(ma_vals)) :],
+                        "fut": fut_trend,
+                        "slope": round(float(slope), 4),
+                    }
+                    log_ds_action(f"Time-Series Trend Forecast run on '{ts_val_col}' ({ts_horizon} steps)")
+
+            if st.session_state.ts_fc_df is not None:
+                tfd = st.session_state.ts_fc_df
+                st.caption(f"Trend Slope per Step: `{tfd['slope']:+.4f}`")
+                fig_ts, ax_ts = plt.subplots(figsize=(7.0, 3.6), dpi=120)
+                hv = tfd["vals"]
+                mv = tfd["ma"]
+                fv = tfd["fut"]
+                ax_ts.plot(range(len(hv)), hv, label="Actual", color="#2563EB", alpha=0.75)
+                ax_ts.plot(range(len(mv)), mv, label="Moving Average", color="#059669", linewidth=2.0)
+                ax_ts.plot(range(len(hv), len(hv) + len(fv)), fv, label="Linear Trend Forecast", color="#D97706", linestyle="--", marker="o")
+                ax_ts.set_title(f"Time-Series Moving Average & Trend Forecast — {tfd['col']}", fontsize=10.5, fontweight="bold")
+                ax_ts.legend()
+                ax_ts.grid(True, linestyle="--", alpha=0.3)
+                plt.tight_layout()
+                st.pyplot(fig_ts, use_container_width=True)
+                plt.close(fig_ts)
+                st.dataframe(
+                    pd.DataFrame({"Future_Step": range(1, len(fv) + 1), f"Forecast_{tfd['col']}": np.round(fv, 2)}),
+                    use_container_width=True,
+                )
+
+    st.divider()
+    if st.button(T("🤖 NLP & Forecasting AI Report जनरेट करें", "🤖 Generate NLP & Forecasting AI Report"), key="nlp_ai_rep_btn"):
+        nlp_ctx = [f"Dataset: {active_df.shape[0]} rows × {active_df.shape[1]} columns"]
+        if st.session_state.nlp_sent_df is not None:
+            vc_s = st.session_state.nlp_sent_df["Sentiment"].value_counts().to_dict()
+            nlp_ctx.append(f"Sentiment Distribution: {vc_s}")
+        if st.session_state.nlp_kw_df is not None and not st.session_state.nlp_kw_df.empty:
+            nlp_ctx.append("Top Keywords: " + ", ".join(st.session_state.nlp_kw_df["Keyword / Phrase"].head(8).tolist()))
+        if st.session_state.ts_fc_df is not None:
+            nlp_ctx.append(f"Time-Series Forecast on '{st.session_state.ts_fc_df['col']}': slope={st.session_state.ts_fc_df['slope']}, next={np.round(st.session_state.ts_fc_df['fut'][:5], 2).tolist()}")
+
+        nlp_summary_txt = "\n".join(nlp_ctx)
+        if is_en():
+            p_nlp = (
+                "You are I'm AI Buddy — a senior NLP & Forecasting Specialist. Based on these results, write a clear report in English with:\n"
+                "1. **NLP & Trend Findings**\n"
+                "2. **What Matters Most for Me & What I Should Do Next (Practical Action Plan)** — highlight the most useful takeaway and exact next step.\n\n"
+                + nlp_summary_txt
+            )
+        else:
+            p_nlp = (
+                "तुम I'm AI Buddy — एक सीनियर NLP और Forecasting विशेषज्ञ हो। नीचे दिए गए रिज़ल्ट के आधार पर सरल हिंदी में रिपोर्ट लिखो:\n"
+                "1. **NLP और Trend के मुख्य निष्कर्ष**\n"
+                "2. **इस रिज़ल्ट से मेरे लिए क्या ज़रूरी है और मुझे आगे क्या करना चाहिए (Next Steps & Useful Takeaways)** — साफ-साफ बताओ कि मेरे काम की सबसे ज़रूरी बात क्या है और अगला कदम क्या होना चाहिए।\n\n"
+                + nlp_summary_txt
+            )
+        with st.spinner(T(f"{selected_provider} से NLP रिपोर्ट बन रही है...", f"Generating NLP report via {selected_provider}...")):
+            n_ans, n_err = call_ai_provider(ai_config, p_nlp)
+        st.session_state.nlp_ai_report = n_ans if n_ans else f"### NLP & Forecasting Summary\n{nlp_summary_txt}\n\n*(AI Note: {n_err})*"
+
+    if st.session_state.nlp_ai_report:
+        st.markdown(st.session_state.nlp_ai_report)
+        st.download_button(
+            T("📥 NLP & Forecasting Report डाउनलोड करें (.md)", "📥 Download NLP & Forecasting Report (.md)"),
+            data=st.session_state.nlp_ai_report.encode("utf-8"),
+            file_name="im_ai_buddy_nlp_forecast_report.md",
+            mime="text/markdown",
+            key="nlp_dl_report_btn",
+        )
+
+# ------------------------------------------------------------------------------
+# MASTER COMBINED AI REPORT DOWNLOAD (ALL TABS IN ONE FILE)
+# ------------------------------------------------------------------------------
+st.divider()
+master_parts = ["# I'm AI Buddy — Complete Master AI Report", f"- **Dataset:** `{st.session_state.uni_loaded_file}` ({active_df.shape[0]} rows × {active_df.shape[1]} columns)"]
+if st.session_state.da_ai_summary:
+    master_parts.extend(["", "## 1. Data Analysis AI Report", st.session_state.da_ai_summary])
+if st.session_state.bi_ai_review:
+    master_parts.extend(["", "## 2. Power BI AI Dashboard Report", st.session_state.bi_ai_review])
+if st.session_state.ds_full_ai_report:
+    master_parts.extend(["", "## 3. Data Science & Gen AI Report", st.session_state.ds_full_ai_report])
+if st.session_state.dl_ai_report:
+    master_parts.extend(["", "## 4. Deep Learning Lab Report", st.session_state.dl_ai_report])
+if st.session_state.nlp_ai_report:
+    master_parts.extend(["", "## 5. NLP & Forecasting Report", st.session_state.nlp_ai_report])
+
+if len(master_parts) > 2:
+    st.download_button(
+        T("📦 सभी AI Reports एक साथ डाउनलोड करें (Master Report .md)", "📦 Download All Generated AI Reports Together (Master Report .md)"),
+        data="\n".join(master_parts).encode("utf-8"),
+        file_name="im_ai_buddy_master_ai_report.md",
+        mime="text/markdown",
+        key="master_all_ai_reports_dl_btn",
+    )

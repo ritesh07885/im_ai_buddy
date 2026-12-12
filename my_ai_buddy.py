@@ -565,13 +565,22 @@ def call_openai_compatible_chat(
 
 
 def call_ollama_fallback(prompt_text, ollama_model="qwen2.5:3b", ollama_url="http://localhost:11434"):
+    clean_url = ollama_url.strip().rstrip("/")
+    if "localhost" in clean_url or "127.0.0.1" in clean_url:
+        hint = T(
+            " (नोट: यदि आप Streamlit Cloud पर हैं, तो 'localhost' आपके PC को नहीं जोड़ सकता — Cloud AI चुनें या ngrok HTTPS URL दें।)",
+            " (Note: On Streamlit Cloud, 'localhost' cannot reach your PC — use a Cloud AI provider or an ngrok HTTPS URL.)",
+        )
+    else:
+        hint = ""
+
     payload = {
         "model": ollama_model,
         "prompt": prompt_text,
         "stream": False,
     }
     req = urllib.request.Request(
-        f"{ollama_url.rstrip('/')}/api/generate",
+        f"{clean_url}/api/generate",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -584,9 +593,9 @@ def call_ollama_fallback(prompt_text, ollama_model="qwen2.5:3b", ollama_url="htt
                 return f"{txt}\n\n*(Provider: Local Ollama — `{ollama_model}`)*", None
         return None, T("Ollama से खाली जवाब आया।", "Empty response received from Ollama.")
     except urllib.error.URLError as e:
-        return None, T(f"Ollama कनेक्ट नहीं हो सका ({e.reason})", f"Could not connect to Ollama ({e.reason})")
+        return None, T(f"Ollama कनेक्ट नहीं हो सका ({e.reason}){hint}", f"Could not connect to Ollama ({e.reason}){hint}")
     except Exception as e:
-        return None, T(f"Ollama एरर: {e}", f"Ollama Error: {e}")
+        return None, T(f"Ollama एरर: {e}{hint}", f"Ollama Error: {e}{hint}")
 
 
 def call_ai_provider(ai_cfg, prompt_text):
@@ -749,6 +758,35 @@ def build_all_columns_profile(df_in):
             if not top_vals.empty:
                 row_dict["Min / Max"] = ", ".join([f"{k} ({v})" for k, v in top_vals.items()])
         rows.append(row_dict)
+    return pd.DataFrame(rows)
+
+
+def build_skew_kurtosis_outlier_table(df_in, num_cols):
+    rows = []
+    for col in num_cols:
+        s = pd.to_numeric(get_1d_series(df_in, col), errors="coerce").dropna()
+        if len(s) >= 4:
+            q1, q3 = s.quantile(0.25), s.quantile(0.75)
+            iqr = q3 - q1
+            low, high = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+            out_cnt = int(((s < low) | (s > high)).sum())
+            skew_v = round(float(s.skew()), 3)
+            kurt_v = round(float(s.kurt()), 3)
+            if abs(skew_v) < 0.5:
+                skew_lbl = "Symmetric" if is_en() else "संतुलित (Symmetric)"
+            elif skew_v >= 0.5:
+                skew_lbl = "Right-Skewed" if is_en() else "दाईं ओर झुका (Right-Skewed)"
+            else:
+                skew_lbl = "Left-Skewed" if is_en() else "बाईं ओर झुका (Left-Skewed)"
+            rows.append({
+                "Column": str(col),
+                "Skewness": skew_v,
+                "Shape": skew_lbl,
+                "Kurtosis": kurt_v,
+                "IQR": round(float(iqr), 2),
+                "Outliers": out_cnt,
+                "Outlier %": round(100.0 * out_cnt / len(s), 2),
+            })
     return pd.DataFrame(rows)
 
 
@@ -989,7 +1027,7 @@ def train_classification_suite(df_sub, target_col, feature_cols, selected_models
     }, None
 
 
-def render_heatmap_fig(corr_df):
+def render_heatmap_fig(corr_df, title_txt="Correlation Heatmap"):
     fig, ax = plt.subplots(figsize=(6.2, 4.4), dpi=120)
     im = ax.imshow(corr_df.values, cmap="coolwarm", vmin=-1, vmax=1)
     ax.set_xticks(np.arange(len(corr_df.columns)))
@@ -1000,7 +1038,7 @@ def render_heatmap_fig(corr_df):
         for j in range(len(corr_df.columns)):
             val = corr_df.iloc[i, j]
             ax.text(j, i, f"{val:.2f}", ha="center", va="center", color="#111827", fontsize=8, fontweight="bold")
-    ax.set_title("Correlation Heatmap", fontsize=11, fontweight="bold")
+    ax.set_title(title_txt, fontsize=11, fontweight="bold")
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     plt.tight_layout()
     return fig
@@ -1704,6 +1742,105 @@ with tab_da:
     st.dataframe(build_all_columns_profile(da_view), use_container_width=True)
     if da_nums:
         st.dataframe(da_view[da_nums].describe().round(2), use_container_width=True)
+
+    # --------------------------------------------------------------------------
+    # NEW ADVANCE ADD-ON 1: SKEWNESS, KURTOSIS & OUTLIER SUMMARY
+    # --------------------------------------------------------------------------
+    st.subheader(T("📉 Skewness, Kurtosis और IQR Outlier ऑडिट", "📉 Skewness, Kurtosis & IQR Outlier Audit"))
+    if da_nums:
+        sk_tbl = build_skew_kurtosis_outlier_table(da_view, da_nums)
+        if not sk_tbl.empty:
+            st.dataframe(sk_tbl, use_container_width=True)
+        else:
+            st.info(T("Skewness/Kurtosis के लिए पर्याप्त Numeric डेटा नहीं है।", "Not enough numeric data for skewness/kurtosis."))
+    else:
+        st.info(T("इस डेटासेट में Numeric कॉलम नहीं है।", "No numeric columns found in this dataset."))
+
+    # --------------------------------------------------------------------------
+    # NEW ADVANCE ADD-ON 2: CORRELATION MATRIX & HEATMAP
+    # --------------------------------------------------------------------------
+    st.subheader(T("🔥 Correlation Matrix और Heatmap", "🔥 Correlation Matrix & Heatmap"))
+    if len(da_nums) >= 2:
+        c_corr1, c_corr2 = st.columns([1.1, 1.3])
+        with c_corr1:
+            corr_method = st.selectbox("Correlation Method:", ["pearson", "spearman"], key="da_corr_method")
+            corr_mat = da_view[da_nums].corr(method=corr_method).round(3)
+            st.dataframe(corr_mat, use_container_width=True)
+        with c_corr2:
+            fig_da_hm = render_heatmap_fig(corr_mat, f"{corr_method.title()} Correlation Heatmap")
+            st.pyplot(fig_da_hm, use_container_width=True)
+            plt.close(fig_da_hm)
+    else:
+        st.info(T("Correlation Heatmap के लिए कम से कम 2 Numeric कॉलम चाहिए।", "At least 2 numeric columns are required for correlation analysis."))
+
+    # --------------------------------------------------------------------------
+    # NEW ADVANCE ADD-ON 3: TOP-N / BOTTOM-N & PARETO (80/20) ANALYSIS
+    # --------------------------------------------------------------------------
+    st.subheader(T("🏆 Top-N / Bottom-N और Pareto (80/20) विश्लेषण", "🏆 Top-N / Bottom-N & Pareto (80/20) Analysis"))
+    if da_all and da_nums:
+        p_c1, p_c2, p_c3, p_c4 = st.columns([1.3, 1.3, 1.0, 1.0])
+        p_cat = p_c1.selectbox(T("Category / Item कॉलम:", "Category / Item Column:"), da_all, key="da_par_cat")
+        p_num = p_c2.selectbox(T("Numeric Metric कॉलम:", "Numeric Metric Column:"), da_nums, key="da_par_num")
+        p_top_n = p_c3.slider("Top / Bottom N:", 3, 20, 8, key="da_par_n")
+        p_order = p_c4.selectbox(T("क्रम:", "Order:"), ["Top (Highest)", "Bottom (Lowest)"], key="da_par_ord")
+
+        p_temp = pd.DataFrame({
+            "k": get_1d_series(da_view, p_cat).astype(str),
+            "v": pd.to_numeric(get_1d_series(da_view, p_num), errors="coerce"),
+        }).dropna(subset=["v"])
+        p_temp = p_temp[p_temp["v"] >= 0]
+
+        if not p_temp.empty:
+            grp_p = p_temp.groupby("k")["v"].sum().sort_values(ascending=False)
+            total_p = grp_p.sum()
+            par_df = pd.DataFrame({
+                str(p_cat): grp_p.index,
+                f"Total_{p_num}": np.round(grp_p.values, 2),
+                "Share %": np.round((grp_p.values / total_p * 100.0) if total_p > 0 else 0.0, 2),
+            })
+            par_df["Cumulative %"] = np.round(par_df["Share %"].cumsum(), 2)
+            vital_80_cnt = int((par_df["Cumulative %"] <= 80.0).sum()) or 1
+            st.caption(
+                T(
+                    f"📌 Pareto (80/20) Insight: कुल **{len(par_df)}** में से शीर्ष **{vital_80_cnt}** **{p_cat}** लगभग 80% कुल `{p_num}` का योगदान दे रहे हैं।",
+                    f"📌 Pareto (80/20) Insight: Top **{vital_80_cnt}** out of **{len(par_df)}** **{p_cat}** drive ~80% of total `{p_num}`.",
+                )
+            )
+            show_par = par_df.head(p_top_n) if p_order.startswith("Top") else par_df.tail(p_top_n).iloc[::-1]
+            st.dataframe(show_par, use_container_width=True)
+
+    # --------------------------------------------------------------------------
+    # NEW ADVANCE ADD-ON 4: PIVOT TABLE / CROSS-TAB BUILDER
+    # --------------------------------------------------------------------------
+    st.subheader(T("🧮 Pivot Table / Cross-Tab Builder", "🧮 Pivot Table / Cross-Tab Builder"))
+    if len(da_all) >= 2 and da_nums:
+        pv1, pv2, pv3, pv4 = st.columns(4)
+        pv_idx = pv1.selectbox(T("Row कॉलम (Index):", "Row Column (Index):"), da_all, key="da_pv_idx")
+        pv_col_opts = [c for c in da_all if c != pv_idx]
+        pv_cols = pv2.selectbox(T("Column कॉलम (Columns):", "Column Header (Columns):"), pv_col_opts, key="da_pv_cols")
+        pv_val = pv3.selectbox(T("Value कॉलम:", "Value Column:"), da_nums, key="da_pv_val")
+        pv_agg = pv4.selectbox("Aggregations:", ["sum", "mean", "count", "max"], key="da_pv_agg")
+
+        pv_work = pd.DataFrame({
+            "r_k": get_1d_series(da_view, pv_idx).astype(str),
+            "c_k": get_1d_series(da_view, pv_cols).astype(str),
+            "v_k": pd.to_numeric(get_1d_series(da_view, pv_val), errors="coerce"),
+        }).dropna(subset=["v_k"])
+
+        if not pv_work.empty:
+            top_r_idx = pv_work.groupby("r_k")["v_k"].sum().sort_values(ascending=False).head(12).index
+            top_c_idx = pv_work.groupby("c_k")["v_k"].sum().sort_values(ascending=False).head(8).index
+            pv_filt = pv_work[pv_work["r_k"].isin(top_r_idx) & pv_work["c_k"].isin(top_c_idx)]
+            if not pv_filt.empty:
+                piv_out = pv_filt.pivot_table(
+                    index="r_k",
+                    columns="c_k",
+                    values="v_k",
+                    aggfunc=pv_agg,
+                    fill_value=0,
+                ).round(2)
+                piv_out.index.name = str(pv_idx)
+                st.dataframe(piv_out, use_container_width=True)
 
     st.subheader(T("📐 GroupBy विश्लेषण और चार्ट", "📐 GroupBy Analysis & Chart"))
     if da_all:

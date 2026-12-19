@@ -1514,7 +1514,7 @@ st.caption(
     )
 )
 
-st.markdown(T("#### 🗂️ Active Workspaces (Browser-Style Tabs)", "#### 🗂️ Active Workspaces (Browser-Style Tabs)"))
+st.markdown(T("#### 🗂️ Active Workspaces ", "#### 🗂️ Active Workspaces "))
 ws_names = list(st.session_state.workspaces.keys())
 bar_cols = st.columns([4.2, 1.1, 0.8])
 

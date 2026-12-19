@@ -181,7 +181,7 @@ DS_FUNCTION_CATALOG = {
 }
 
 # ==============================================================================
-# GLOBAL SESSION STATE
+# GLOBAL SESSION STATE & MULTI-WORKSPACE SETUP
 # ==============================================================================
 defaults_state = {
     "uni_loaded_file": None,
@@ -224,6 +224,43 @@ defaults_state = {
 for _k, _v in defaults_state.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
+
+# Browser-Style Multi-Workspace Tabs State
+if "workspaces" not in st.session_state:
+    st.session_state.workspaces = {
+        "Workspace 1": {
+            "file_sig": None,
+            "raw_df": None,
+            "df": None,
+            "img": None,
+            "img_name": None,
+            "action_log": [],
+        }
+    }
+if "active_ws" not in st.session_state:
+    st.session_state.active_ws = "Workspace 1"
+
+
+def save_current_workspace():
+    curr = st.session_state.active_ws
+    if curr in st.session_state.workspaces:
+        st.session_state.workspaces[curr]["file_sig"] = st.session_state.uni_loaded_file
+        st.session_state.workspaces[curr]["raw_df"] = st.session_state.uni_raw_df
+        st.session_state.workspaces[curr]["df"] = st.session_state.uni_df
+        st.session_state.workspaces[curr]["img"] = st.session_state.uni_uploaded_img
+        st.session_state.workspaces[curr]["img_name"] = st.session_state.uni_img_name
+        st.session_state.workspaces[curr]["action_log"] = st.session_state.ds_action_log
+
+
+def load_workspace(ws_name):
+    data = st.session_state.workspaces[ws_name]
+    st.session_state.active_ws = ws_name
+    st.session_state.uni_loaded_file = data["file_sig"]
+    st.session_state.uni_raw_df = data["raw_df"]
+    st.session_state.uni_df = data["df"]
+    st.session_state.uni_uploaded_img = data["img"]
+    st.session_state.uni_img_name = data["img_name"]
+    st.session_state.ds_action_log = data["action_log"]
 
 
 # ==============================================================================
@@ -1463,28 +1500,75 @@ if st.sidebar.button(T("🔄 मूल डेटा पर रीसेट क�
         st.session_state.ts_fc_df = None
         st.session_state.nlp_ai_report = None
         st.session_state.ds_action_log = []
+        save_current_workspace()
         st.rerun()
 
 # ==============================================================================
-# TOP HEADER & SHARED FILE UPLOADER (CSV, XLSX, JPG, JPEG, PNG)
+# TOP HEADER & BROWSER-STYLE MULTI-WORKSPACE TABS
 # ==============================================================================
 st.title("🤖 I'm AI Buddy")
 st.caption(
     T(
-        f"सक्रिय AI इंजन: **{selected_provider}** — Complete Data Science Studio, Auto Image Processing, Data Cleaning, Feature Engineering, SQL Studio, Power BI AI & ML/Gen AI।",
-        f"Active AI Engine: **{selected_provider}** — Complete Data Science Studio, Auto Image Processing, Data Cleaning, Feature Engineering, SQL Studio, Power BI AI & ML/Gen AI.",
+        f"सक्रिय AI इंजन: **{selected_provider}** — Complete Data Science Studio, Multi-Workspace Tabs, Auto Image Processing, Data Cleaning, SQL Studio, Power BI AI & ML/Gen AI।",
+        f"Active AI Engine: **{selected_provider}** — Complete Data Science Studio, Multi-Workspace Tabs, Auto Image Processing, Data Cleaning, SQL Studio, Power BI AI & ML/Gen AI.",
     )
 )
 
+st.markdown(T("#### 🗂️ Active Workspaces (Browser-Style Tabs)", "#### 🗂️ Active Workspaces (Browser-Style Tabs)"))
+ws_names = list(st.session_state.workspaces.keys())
+bar_cols = st.columns([4.2, 1.1, 0.8])
+
+with bar_cols[0]:
+    chosen_ws = st.radio(
+        "Workspace switch:",
+        ws_names,
+        index=ws_names.index(st.session_state.active_ws) if st.session_state.active_ws in ws_names else 0,
+        horizontal=True,
+        label_visibility="collapsed",
+        key="ws_tab_switcher",
+    )
+    if chosen_ws != st.session_state.active_ws:
+        save_current_workspace()
+        load_workspace(chosen_ws)
+        st.rerun()
+
+with bar_cols[1]:
+    if st.button(T("➕ नया Tab", "➕ New Tab"), use_container_width=True, key="add_new_ws_tab"):
+        save_current_workspace()
+        new_idx = len(st.session_state.workspaces) + 1
+        new_name = f"Workspace {new_idx}"
+        while new_name in st.session_state.workspaces:
+            new_idx += 1
+            new_name = f"Workspace {new_idx}"
+        st.session_state.workspaces[new_name] = {
+            "file_sig": None,
+            "raw_df": None,
+            "df": None,
+            "img": None,
+            "img_name": None,
+            "action_log": [],
+        }
+        load_workspace(new_name)
+        st.rerun()
+
+with bar_cols[2]:
+    if len(ws_names) > 1 and st.button(T("❌ बंद करें", "❌ Close"), use_container_width=True, key="close_ws_tab"):
+        curr_del = st.session_state.active_ws
+        del st.session_state.workspaces[curr_del]
+        next_ws = list(st.session_state.workspaces.keys())[0]
+        load_workspace(next_ws)
+        st.rerun()
+
+curr_ws = st.session_state.active_ws
 top_u1, top_u2 = st.columns([3, 1])
 with top_u1:
     uploaded_file = st.file_uploader(
         T(
-            "अपनी CSV, Excel (.xlsx) या Image (.jpg, .jpeg, .png) फ़ाइल अपलोड करें (Image अपलोड करते ही ऑटो-प्रोसेस होगी)",
-            "Upload your CSV, Excel (.xlsx), or Image (.jpg, .jpeg, .png) file (Images auto-process on upload)",
+            f"[{curr_ws}] अपनी CSV, Excel (.xlsx) या Image (.jpg, .jpeg, .png) फ़ाइल अपलोड करें",
+            f"[{curr_ws}] Upload your CSV, Excel (.xlsx), or Image (.jpg, .jpeg, .png) file",
         ),
         type=["csv", "xlsx", "jpg", "jpeg", "png"],
-        key="uni_file_uploader",
+        key=f"uni_file_uploader_{curr_ws}",
     )
 
 if uploaded_file is not None:
@@ -1513,6 +1597,7 @@ if uploaded_file is not None:
                     contrast_f=st.session_state.img_contrast,
                 ).convert("RGBA")
                 st.session_state.bi_bg_src = f"Auto-Processed Image ({uploaded_file.name})"
+                save_current_workspace()
         else:
             file_sig = f"{uploaded_file.name}:{len(raw_file_bytes)}"
             if st.session_state.uni_loaded_file != file_sig or st.session_state.uni_df is None:
@@ -1530,25 +1615,23 @@ if uploaded_file is not None:
                 st.session_state.ds_cluster_res = None
                 st.session_state.ds_feat_rank_df = None
                 st.session_state.ds_action_log = []
+                save_current_workspace()
     except Exception as exc:
         st.error(T(f"❌ फ़ाइल प्रोसेस करने में एरर आई: {exc}", f"❌ Error processing uploaded file: {exc}"))
         st.stop()
 else:
-    st.session_state.uni_loaded_file = None
-    st.session_state.uni_raw_df = None
-    st.session_state.uni_df = None
-    if st.session_state.uni_uploaded_img is None:
+    if st.session_state.uni_df is None and st.session_state.uni_uploaded_img is None:
         st.info(
             T(
-                "📂 कृपया शुरू करने के लिए अपनी CSV, Excel या Image (JPG/PNG) फ़ाइल अपलोड करें। अभी कोई सैंपल डेटा लोड नहीं है।",
-                "📂 Please upload your CSV, Excel, or Image (JPG/PNG) file to get started. No sample dataset is preloaded.",
+                f"📂 **[{curr_ws}]** में शुरू करने के लिए अपनी CSV, Excel या Image (JPG/PNG) फ़ाइल अपलोड करें। आप ऊपर **➕ नया Tab** दबाकर दूसरी फ़ाइल भी साथ में खोल सकते हैं।",
+                f"📂 Upload your CSV, Excel, or Image (JPG/PNG) file in **[{curr_ws}]** to get started. Click **➕ New Tab** above to open another file alongside it.",
             )
         )
         st.stop()
 
 if st.session_state.uni_uploaded_img is not None and (st.session_state.uni_df is None or st.session_state.uni_df.empty):
     img_now = st.session_state.uni_uploaded_img
-    proc_now = render_auto_image_pipeline_ui(img_now, st.session_state.uni_img_name or "image.png", key_prefix="solo_img")
+    proc_now = render_auto_image_pipeline_ui(img_now, st.session_state.uni_img_name or "image.png", key_prefix=f"solo_img_{curr_ws}")
     st.session_state.bi_bg_img = proc_now.convert("RGBA")
     st.info(
         T(
@@ -1563,12 +1646,14 @@ if active_df is None or active_df.empty:
     st.warning(T("⚠️ कृपया डेटा वाली CSV या Excel फ़ाइल अपलोड करें।", "⚠️ Please upload a non-empty CSV or Excel file."))
     st.stop()
 
+save_current_workspace()
+
 with top_u2:
-    st.metric(T("सक्रिय डेटा आकार", "Active Dataset Shape"), f"{active_df.shape[0]} × {active_df.shape[1]}")
+    st.metric(T(f"[{curr_ws}] आकार", f"[{curr_ws}] Shape"), f"{active_df.shape[0]} × {active_df.shape[1]}")
     st.download_button(
         T("📥 वर्तमान डेटा (.csv)", "📥 Current Dataset (.csv)"),
         data=active_df.to_csv(index=False).encode("utf-8"),
-        file_name="im_ai_buddy_dataset.csv",
+        file_name=f"im_ai_buddy_{curr_ws.lower().replace(' ', '_')}.csv",
         mime="text/csv",
         use_container_width=True,
     )
@@ -1581,7 +1666,7 @@ if st.session_state.uni_uploaded_img is not None:
         proc_with_df = render_auto_image_pipeline_ui(
             st.session_state.uni_uploaded_img,
             st.session_state.uni_img_name or "image.png",
-            key_prefix="with_df_img",
+            key_prefix=f"with_df_img_{curr_ws}",
         )
         st.session_state.bi_bg_img = proc_with_df.convert("RGBA")
 
@@ -1598,7 +1683,7 @@ tab_da, tab_sql, tab_pbi, tab_ds, tab_dl, tab_nlp = st.tabs([
 ])
 
 # ------------------------------------------------------------------------------
-# TAB 1: ADVANCE DATA ANALYSIS & CLEANING + USD TO INR CONVERTER + REPORT EXPORT
+# TAB 1: ADVANCE DATA ANALYSIS & CLEANING + 1-CLICK AUTO-CLEAN + EXPORT
 # ------------------------------------------------------------------------------
 with tab_da:
     st.header(T("📊 Advance Data Analysis और डेटा क्लीनिंग", "📊 Advanced Data Analysis & Data Cleaning"))
@@ -1607,11 +1692,49 @@ with tab_da:
     da_cats = active_df.select_dtypes(exclude="number").columns.tolist()
     da_all = active_df.columns.tolist()
 
+    total_nulls = int(active_df.isna().sum().sum())
+    total_dups = int(active_df.duplicated().sum())
+
     m1, m2, m3, m4 = st.columns(4)
     m1.metric(T("कुल पंक्तियाँ", "Total Rows"), active_df.shape[0])
     m2.metric(T("कुल कॉलम", "Total Columns"), active_df.shape[1])
-    m3.metric(T("खाली सेल (Nulls)", "Missing Cells (Nulls)"), int(active_df.isna().sum().sum()))
-    m4.metric(T("डुप्लीकेट पंक्तियाँ", "Duplicate Rows"), int(active_df.duplicated().sum()))
+    m3.metric(T("खाली सेल (Nulls)", "Missing Cells (Nulls)"), total_nulls)
+    m4.metric(T("डुप्लीकेट पंक्तियाँ", "Duplicate Rows"), total_dups)
+
+    ac_col1, ac_col2 = st.columns([2.2, 1.0])
+    with ac_col1:
+        if total_nulls > 0:
+            null_summary = active_df.isna().sum()
+            null_summary = null_summary[null_summary > 0].sort_values(ascending=False)
+            null_str = ", ".join([f"**{k}** ({v})" for k, v in null_summary.head(6).items()])
+            st.warning(
+                T(
+                    f"⚠️ Missing Values पाए गए: {null_str}",
+                    f"⚠️ Missing Values detected in: {null_str}",
+                )
+            )
+        else:
+            st.success(T("✅ डेटासेट में कोई Missing Value नहीं है।", "✅ No missing values found in the dataset."))
+
+    with ac_col2:
+        if st.button(
+            T("✨ 1-Click Auto-Clean", "✨ 1-Click Auto-Clean"),
+            type="primary",
+            use_container_width=True,
+            key="da_one_click_autoclean",
+        ):
+            tmp = active_df.drop_duplicates().reset_index(drop=True)
+            for col in tmp.select_dtypes(include=["object", "string"]).columns:
+                tmp[col] = get_1d_series(tmp, col).apply(lambda x: x.strip() if isinstance(x, str) else x)
+            for col in tmp.select_dtypes(include="number").columns:
+                s_n = pd.to_numeric(get_1d_series(tmp, col), errors="coerce")
+                tmp[col] = s_n.fillna(s_n.median())
+            for col in tmp.select_dtypes(exclude="number").columns:
+                tmp[col] = get_1d_series(tmp, col).fillna("Unknown")
+            st.session_state.uni_df = tmp
+            log_ds_action("Data Analysis: 1-Click Auto-Clean (dedup, trim, median/Unknown impute)")
+            save_current_workspace()
+            st.rerun()
 
     with st.expander(
         T("🧹 डेटा क्लीनिंग और कॉलम एडिटिंग (सभी Tabs पर लागू होगा)", "🧹 Data Cleaning & Column Editing (Applies across all tabs)"),
@@ -1622,6 +1745,7 @@ with tab_da:
             if st.button(T("🗑️ डुप्लीकेट पंक्तियाँ हटाएं", "🗑️ Drop Duplicate Rows"), key="da_drop_dups"):
                 st.session_state.uni_df = active_df.drop_duplicates().reset_index(drop=True)
                 log_ds_action("Data Analysis: Dropped duplicate rows")
+                save_current_workspace()
                 st.rerun()
             if st.button(T("✂️ टेक्स्ट से अतिरिक्त स्पेस हटाएं (Trim)", "✂️ Trim Whitespace from Text"), key="da_trim"):
                 tmp = active_df.copy()
@@ -1629,6 +1753,7 @@ with tab_da:
                     tmp[col] = get_1d_series(tmp, col).apply(lambda x: x.strip() if isinstance(x, str) else x)
                 st.session_state.uni_df = tmp
                 log_ds_action("Data Analysis: Trimmed whitespace from text columns")
+                save_current_workspace()
                 st.rerun()
 
         with c_clean2:
@@ -1651,6 +1776,7 @@ with tab_da:
                     tmp = tmp.dropna().reset_index(drop=True)
                 st.session_state.uni_df = tmp
                 log_ds_action(f"Data Analysis: Handled nulls ({null_action})")
+                save_current_workspace()
                 st.rerun()
 
         with c_clean3:
@@ -1660,6 +1786,7 @@ with tab_da:
                 if ren_new.strip() and ren_new.strip() != ren_col:
                     st.session_state.uni_df = active_df.rename(columns={ren_col: ren_new.strip()})
                     log_ds_action(f"Data Analysis: Renamed '{ren_col}' -> '{ren_new.strip()}'")
+                    save_current_workspace()
                     st.rerun()
 
     with st.expander(T("💱 USD Range कॉलम को Indian Rupee (INR) में बदलें", "💱 Convert USD Range Column to Indian Rupee (INR)"), expanded=False):
@@ -1694,6 +1821,7 @@ with tab_da:
                 tmp_df[new_inr_col] = inr_vals.values
                 st.session_state.uni_df = tmp_df
                 log_ds_action(f"Data Analysis: Added INR column '{new_inr_col}'")
+                save_current_workspace()
                 st.rerun()
 
     st.subheader(T("🔎 इंटरएक्टिव फ़िल्टर और कॉलम एक्सप्लोरर", "🔎 Interactive Filter & Column Explorer"))
@@ -1743,9 +1871,6 @@ with tab_da:
     if da_nums:
         st.dataframe(da_view[da_nums].describe().round(2), use_container_width=True)
 
-    # --------------------------------------------------------------------------
-    # NEW ADVANCE ADD-ON 1: SKEWNESS, KURTOSIS & OUTLIER SUMMARY
-    # --------------------------------------------------------------------------
     st.subheader(T("📉 Skewness, Kurtosis और IQR Outlier ऑडिट", "📉 Skewness, Kurtosis & IQR Outlier Audit"))
     if da_nums:
         sk_tbl = build_skew_kurtosis_outlier_table(da_view, da_nums)
@@ -1756,9 +1881,6 @@ with tab_da:
     else:
         st.info(T("इस डेटासेट में Numeric कॉलम नहीं है।", "No numeric columns found in this dataset."))
 
-    # --------------------------------------------------------------------------
-    # NEW ADVANCE ADD-ON 2: CORRELATION MATRIX & HEATMAP
-    # --------------------------------------------------------------------------
     st.subheader(T("🔥 Correlation Matrix और Heatmap", "🔥 Correlation Matrix & Heatmap"))
     if len(da_nums) >= 2:
         c_corr1, c_corr2 = st.columns([1.1, 1.3])
@@ -1773,9 +1895,6 @@ with tab_da:
     else:
         st.info(T("Correlation Heatmap के लिए कम से कम 2 Numeric कॉलम चाहिए।", "At least 2 numeric columns are required for correlation analysis."))
 
-    # --------------------------------------------------------------------------
-    # NEW ADVANCE ADD-ON 3: TOP-N / BOTTOM-N & PARETO (80/20) ANALYSIS
-    # --------------------------------------------------------------------------
     st.subheader(T("🏆 Top-N / Bottom-N और Pareto (80/20) विश्लेषण", "🏆 Top-N / Bottom-N & Pareto (80/20) Analysis"))
     if da_all and da_nums:
         p_c1, p_c2, p_c3, p_c4 = st.columns([1.3, 1.3, 1.0, 1.0])
@@ -1809,9 +1928,6 @@ with tab_da:
             show_par = par_df.head(p_top_n) if p_order.startswith("Top") else par_df.tail(p_top_n).iloc[::-1]
             st.dataframe(show_par, use_container_width=True)
 
-    # --------------------------------------------------------------------------
-    # NEW ADVANCE ADD-ON 4: PIVOT TABLE / CROSS-TAB BUILDER
-    # --------------------------------------------------------------------------
     st.subheader(T("🧮 Pivot Table / Cross-Tab Builder", "🧮 Pivot Table / Cross-Tab Builder"))
     if len(da_all) >= 2 and da_nums:
         pv1, pv2, pv3, pv4 = st.columns(4)
@@ -1922,7 +2038,7 @@ with tab_da:
 
     st.divider()
     report_sections = [
-        "# I'm AI Buddy — Data Analysis Report",
+        f"# I'm AI Buddy — Data Analysis Report ({curr_ws})",
         f"- **Dataset Shape:** {da_view.shape[0]} rows × {da_view.shape[1]} columns",
         f"- **Active Columns:** {', '.join(map(str, cols_to_show))}",
         "",
@@ -1935,7 +2051,7 @@ with tab_da:
     st.download_button(
         T("📄 पूरी Analysis रिपोर्ट डाउनलोड करें (.md)", "📄 Download Full Analysis Report (.md)"),
         data="\n".join(report_sections).encode("utf-8"),
-        file_name="im_ai_buddy_analysis_report.md",
+        file_name=f"im_ai_buddy_analysis_{curr_ws.lower().replace(' ', '_')}.md",
         mime="text/markdown",
         key="da_dl_report_btn",
     )
@@ -2074,6 +2190,7 @@ with tab_pbi:
                 st.session_state.uni_df = pd.concat([edited_bi_grid, active_df.iloc[500:]], ignore_index=True)
             else:
                 st.session_state.uni_df = edited_bi_grid
+            save_current_workspace()
             st.rerun()
 
     bi_nums = active_df.select_dtypes(include="number").columns.tolist()
@@ -2215,7 +2332,7 @@ with tab_pbi:
             )
 
 # ------------------------------------------------------------------------------
-# TAB 4: COMPLETE DATA SCIENCE STUDIO + ALL FUNCTIONS BOX + ONE-CLICK AI REPORT
+# TAB 4: COMPLETE DATA SCIENCE STUDIO
 # ------------------------------------------------------------------------------
 with tab_ds:
     st.header(
@@ -2334,6 +2451,7 @@ with tab_ds:
                             tmp[c] = s_c.fillna(const_val)
                 st.session_state.uni_df = tmp
                 log_ds_action(f"Cleaning: {imp_method} on {imp_cols or 'all'}")
+                save_current_workspace()
                 st.rerun()
 
         with cl_t2:
@@ -2357,6 +2475,7 @@ with tab_ds:
                     tmp[cast_col] = s_c.astype("category")
                 st.session_state.uni_df = tmp
                 log_ds_action(f"Type Cast: '{cast_col}' -> {cast_type}")
+                save_current_workspace()
                 st.rerun()
 
             if ds_nums:
@@ -2375,6 +2494,7 @@ with tab_ds:
                         tmp = tmp[(s_o >= low) & (s_o <= high)].reset_index(drop=True)
                     st.session_state.uni_df = tmp
                     log_ds_action(f"Outlier ({out_act}): '{out_col}'")
+                    save_current_workspace()
                     st.rerun()
 
         with cl_t3:
@@ -2406,6 +2526,7 @@ with tab_ds:
                         tmp[new_col_name.strip()] = ((b_s - a_s) / a_s.replace(0, np.nan)) * 100.0
                     st.session_state.uni_df = tmp
                     log_ds_action(f"Added Column '{new_col_name.strip()}' ({f_c1} {f_op} {f_c2})")
+                    save_current_workspace()
                     st.rerun()
 
             drop_c_sel = st.multiselect(T("हटाने योग्य कॉलम्स (Drop Columns):", "Columns to Drop:"), ds_all, key="ds_drop_cols_sel")
@@ -2414,6 +2535,7 @@ with tab_ds:
                 if keep_c:
                     st.session_state.uni_df = active_df[keep_c].copy()
                     log_ds_action(f"Dropped Columns: {drop_c_sel}")
+                    save_current_workspace()
                     st.rerun()
 
     st.subheader("⚙️ 2. Feature Engineering, Scaling, Encoding & PCA")
@@ -2454,6 +2576,7 @@ with tab_ds:
                         tmp[out_n] = pd.qcut(s_v, q=4, labels=["Q1", "Q2", "Q3", "Q4"], duplicates="drop").astype(str)
                     st.session_state.uni_df = tmp
                     log_ds_action(f"Feature Eng: {fe_num_op} on '{fe_num_col}' -> '{out_n}'")
+                    save_current_workspace()
                     st.rerun()
 
             with fe_c2:
@@ -2481,6 +2604,7 @@ with tab_ds:
                             tmp[f"{fe_cat_col}_day"] = dt_s.dt.day
                     st.session_state.uni_df = tmp
                     log_ds_action(f"Feature Eng: {fe_cat_op} on '{fe_cat_col}'")
+                    save_current_workspace()
                     st.rerun()
 
             with fe_c3:
@@ -2503,6 +2627,7 @@ with tab_ds:
                             st.session_state.uni_df = tmp
                             ev_str = ", ".join([f"PC{i+1}: {r*100:.1f}%" for i, r in enumerate(pca_m.explained_variance_ratio_)])
                             log_ds_action(f"PCA Added ({ev_str})")
+                            save_current_workspace()
                             st.rerun()
                 else:
                     st.info(T("PCA के लिए कम से कम 2 Numeric कॉलम चाहिए।", "At least 2 numeric columns are required for PCA."))
@@ -2989,7 +3114,7 @@ with tab_ds:
 
 
 # ------------------------------------------------------------------------------
-# TAB 5: DEEP LEARNING LAB (NEURAL NETWORKS, 1D-CNN/RNN SEQUENCE & AUTOENCODER)
+# TAB 5: DEEP LEARNING LAB
 # ------------------------------------------------------------------------------
 with tab_dl:
     st.header(
@@ -3324,7 +3449,7 @@ with tab_dl:
 
 
 # ------------------------------------------------------------------------------
-# TAB 6: NLP & TIME-SERIES FORECASTING (NON-DEEP-LEARNING / CLASSICAL & TEXT)
+# TAB 6: NLP & TIME-SERIES FORECASTING
 # ------------------------------------------------------------------------------
 with tab_nlp:
     st.header(
@@ -3579,7 +3704,10 @@ with tab_nlp:
 # MASTER COMBINED AI REPORT DOWNLOAD (ALL TABS IN ONE FILE)
 # ------------------------------------------------------------------------------
 st.divider()
-master_parts = ["# I'm AI Buddy — Complete Master AI Report", f"- **Dataset:** `{st.session_state.uni_loaded_file}` ({active_df.shape[0]} rows × {active_df.shape[1]} columns)"]
+master_parts = [
+    f"# I'm AI Buddy — Complete Master AI Report ({curr_ws})",
+    f"- **Dataset:** `{st.session_state.uni_loaded_file}` ({active_df.shape[0]} rows × {active_df.shape[1]} columns)",
+]
 if st.session_state.da_ai_summary:
     master_parts.extend(["", "## 1. Data Analysis AI Report", st.session_state.da_ai_summary])
 if st.session_state.bi_ai_review:
@@ -3595,7 +3723,7 @@ if len(master_parts) > 2:
     st.download_button(
         T("📦 सभी AI Reports एक साथ डाउनलोड करें (Master Report .md)", "📦 Download All Generated AI Reports Together (Master Report .md)"),
         data="\n".join(master_parts).encode("utf-8"),
-        file_name="im_ai_buddy_master_ai_report.md",
+        file_name=f"im_ai_buddy_master_{curr_ws.lower().replace(' ', '_')}.md",
         mime="text/markdown",
         key="master_all_ai_reports_dl_btn",
     )
